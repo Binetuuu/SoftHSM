@@ -210,6 +210,6 @@ public class CryptographicKey {
     @Override
     public String toString() {
         return String.format("CryptographicKey{id='%s', alias='%s', algorithm=%s, status=%s}", 
-            id, alias, algorithm, status);
+            id, alias, algorithm != null ? algorithm.name() : null, status != null ? status.name() : null);
     }
 }

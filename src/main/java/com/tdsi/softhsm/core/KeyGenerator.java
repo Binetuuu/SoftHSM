@@ -154,6 +154,7 @@ public class KeyGenerator {
             
             // Extraire la clé secrète
             SecretKey secretKey;
+            java.security.PublicKey publicKey = null;
             if (result.isSymmetric()) {
                 secretKey = result.getSecretKey();
             } else if (result.isAsymmetric()) {
@@ -161,13 +162,15 @@ public class KeyGenerator {
                 byte[] privateKeyBytes = result.getKeyPair().getPrivate().getEncoded();
                 secretKey = new javax.crypto.spec.SecretKeySpec(privateKeyBytes, 
                     request.getAlgorithm().getAlgorithmName());
+                // La clé publique est conservée avec les métadonnées
+                publicKey = result.getKeyPair().getPublic();
             } else {
                 throw new KeyGenerationException(
                     "Type de clé non supporté pour le stockage", null);
             }
             
             // Stocker la clé de manière sécurisée
-            secureStorage.storeKey(result.getMetadata(), secretKey, keyPassword);
+            secureStorage.storeKey(result.getMetadata(), secretKey, keyPassword, publicKey);
             
             long duration = System.currentTimeMillis() - startTime;
             result.setGenerationTimeMs(duration);
