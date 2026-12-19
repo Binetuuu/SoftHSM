@@ -8,9 +8,20 @@ import com.tdsi.softhsm.security.KeyEncryptionService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.tdsi.softhsm.model.enums.Algorithm;
+import com.tdsi.softhsm.model.enums.KeyStatus;
+import com.tdsi.softhsm.model.enums.KeyType;
+import com.tdsi.softhsm.model.enums.KeyUsage;
+
 import javax.crypto.SecretKey;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.KeyStoreException;
+import java.security.PublicKey;
+import java.time.LocalDateTime;
 import java.util.*;
 
 /**
@@ -48,11 +59,20 @@ public class SecureKeyStorage {
      */
     private static final String METADATA_ALGORITHM = "metadata";
     
+    /**
+     * Préfixe des entrées contenant les métadonnées chiffrées d'une clé.
+     * Les métadonnées sont chiffrées par la KEK (AES-256-GCM) puis rangées
+     * dans le même KeyStore : elles survivent au redémarrage et sont
+     * incluses dans les sauvegardes.
+     */
+    private static final String META_ALIAS_PREFIX = "meta_";
+    
     private final KeyStoreService keyStoreService;
     private final KeyEncryptionService encryptionService;
     private final KeyDerivationService derivationService;
     private final SecretKey masterKey;
     private final Map<String, KeyMetadata> metadataCache;
+    private final char[] metadataEntryPassword;
     
     /**
      * Constructeur - Initialise le stockage sécurisé avec un mot de passe maître
@@ -74,9 +94,13 @@ public class SecureKeyStorage {
             this.encryptionService = new KeyEncryptionService();
             this.derivationService = new KeyDerivationService();
             this.metadataCache = new HashMap<>();
+            this.metadataEntryPassword = keystorePassword.clone();
             
             // Dériver ou récupérer la clé maître
             this.masterKey = initializeMasterKey(masterPassword);
+            
+            // Recharger les métadonnées persistées
+            loadAllMetadata();
             
             logger.info("SecureKeyStorage initialisé avec succès");
             
@@ -149,6 +173,19 @@ public class SecureKeyStorage {
      */
     public void storeKey(CryptographicKey key, SecretKey secretKey, char[] keyPassword) 
             throws KeyStorageException {
+        storeKey(key, secretKey, keyPassword, null);
+    }
+    
+    /**
+     * Stocke une clé et, pour une paire asymétrique, sa clé publique.
+     * La clé publique n'est pas secrète : elle est conservée (encodage X.509)
+     * dans les métadonnées chiffrées afin de pouvoir vérifier des signatures,
+     * chiffrer pour le propriétaire ou l'exporter sans déchiffrer la clé privée.
+     *
+     * @param publicKey clé publique de la paire, ou null pour une clé symétrique
+     */
+    public void storeKey(CryptographicKey key, SecretKey secretKey, char[] keyPassword,
+                         PublicKey publicKey) throws KeyStorageException {
         Objects.requireNonNull(key, "La clé ne peut pas être null");
         Objects.requireNonNull(secretKey, "La clé secrète ne peut pas être null");
         Objects.requireNonNull(keyPassword, "Le mot de passe de la clé ne peut pas être null");
@@ -192,14 +229,16 @@ public class SecureKeyStorage {
             // Stocker dans le KeyStore
             keyStoreService.storeSecretKey(alias, wrappedKey, keyPassword);
             
-            // Stocker les métadonnées en cache
-            KeyMetadata metadata = new KeyMetadata(
-                key.getId(),
-                key.getAlgorithm().name(),
-                key.getKeyType(),
-                key.getCreatedAt(),
-                key.getDescription()
-            );
+            // Construire et persister les métadonnées (chiffrées par la KEK)
+            KeyMetadata metadata = KeyMetadata.from(key,
+                publicKey != null ? publicKey.getEncoded() : null);
+            try {
+                persistMetadata(metadata);
+            } catch (KeyStorageException e) {
+                // Annuler : pas de clé sans métadonnées
+                keyStoreService.deleteEntry(alias);
+                throw e;
+            }
             metadataCache.put(key.getId(), metadata);
             
             // Nettoyer les données sensibles
@@ -262,7 +301,7 @@ public class SecureKeyStorage {
             SecretKey secretKey = encryptionService.decryptKey(
                 encryptedData, 
                 masterKey, 
-                metadata.getAlgorithm()
+                metadata.getJcaAlgorithmName()
             );
             
             // Nettoyer les données sensibles
@@ -313,6 +352,10 @@ public class SecureKeyStorage {
             }
             
             keyStoreService.deleteEntry(alias);
+            String metaAlias = META_ALIAS_PREFIX + keyId;
+            if (keyStoreService.containsAlias(metaAlias)) {
+                keyStoreService.deleteEntry(metaAlias);
+            }
             metadataCache.remove(keyId);
             
             logger.info("Clé supprimée : {}", keyId);
@@ -399,8 +442,9 @@ public class SecureKeyStorage {
     public void restore(Path backupPath) throws KeyStorageException {
         try {
             keyStoreService.restore(backupPath);
-            // Vider le cache de métadonnées car elles pourraient être obsolètes
+            // Recharger les métadonnées de la sauvegarde
             metadataCache.clear();
+            loadAllMetadata();
             logger.info("Restauration effectuée depuis : {}", backupPath);
         } catch (KeyStoreException e) {
             throw new KeyStorageException("Échec de la restauration", e);
@@ -414,13 +458,9 @@ public class SecureKeyStorage {
      * @throws KeyStorageException Si le comptage échoue
      */
     public int getKeyCount() throws KeyStorageException {
-        try {
-            // Soustraire 1 pour le salt maître qui n'est pas une clé utilisateur
-            int totalEntries = keyStoreService.size();
-            return Math.max(0, totalEntries - 1);
-        } catch (KeyStoreException e) {
-            throw new KeyStorageException("Échec du comptage des clés", e);
-        }
+        // Seules les entrées "key_" sont des clés utilisateur
+        // (le salt maître et les entrées "meta_" sont exclus)
+        return listKeyIds().size();
     }
     
     /**
@@ -434,62 +474,247 @@ public class SecureKeyStorage {
     }
     
     /**
+     * Chiffre les métadonnées avec la KEK et les range dans le KeyStore.
+     */
+    private void persistMetadata(KeyMetadata metadata) throws KeyStorageException {
+        byte[] plain = metadata.serialize();
+        try {
+            KeyEncryptionService.EncryptedData encrypted = encryptionService.encrypt(plain, masterKey);
+            byte[] combined = encrypted.toCombinedArray();
+            byte[] padded = pack(combined);
+            String metaAlias = META_ALIAS_PREFIX + metadata.getKeyId();
+            if (keyStoreService.containsAlias(metaAlias)) {
+                keyStoreService.deleteEntry(metaAlias);
+            }
+            keyStoreService.storeSecretKey(metaAlias,
+                new javax.crypto.spec.SecretKeySpec(padded, "AES"), metadataEntryPassword);
+            encrypted.clear();
+            Arrays.fill(combined, (byte) 0);
+            Arrays.fill(padded, (byte) 0);
+        } catch (KeyStoreException | EncryptionException e) {
+            throw new KeyStorageException("Échec de l'enregistrement des métadonnées : "
+                + metadata.getKeyId(), e);
+        } finally {
+            Arrays.fill(plain, (byte) 0);
+        }
+    }
+    
+    /**
+     * Recharge en mémoire toutes les métadonnées présentes dans le KeyStore.
+     * Une entrée illisible est ignorée (journalisée) sans bloquer le démarrage.
+     */
+    private void loadAllMetadata() throws KeyStorageException {
+        try {
+            for (String alias : keyStoreService.listAliases()) {
+                if (!alias.startsWith(META_ALIAS_PREFIX)) {
+                    continue;
+                }
+                try {
+                    byte[] padded = keyStoreService.getSecretKey(alias, metadataEntryPassword).getEncoded();
+                    byte[] combined = unpack(padded);
+                    KeyEncryptionService.EncryptedData encrypted =
+                        KeyEncryptionService.EncryptedData.fromCombinedArray(combined);
+                    byte[] plain = encryptionService.decrypt(encrypted, masterKey);
+                    KeyMetadata metadata = KeyMetadata.deserialize(plain);
+                    metadataCache.put(metadata.getKeyId(), metadata);
+                    Arrays.fill(plain, (byte) 0);
+                    Arrays.fill(padded, (byte) 0);
+                } catch (Exception e) {
+                    logger.warn("Métadonnées illisibles pour l'entrée {} : {}", alias, e.getMessage());
+                }
+            }
+            logger.info("{} fiche(s) de métadonnées rechargée(s)", metadataCache.size());
+        } catch (KeyStoreException e) {
+            throw new KeyStorageException("Échec du chargement des métadonnées", e);
+        }
+    }
+    
+    /** En-tête de 4 octets (taille) + données, complété à un multiple de 32 octets. */
+    private static byte[] pack(byte[] data) {
+        int paddedSize = ((data.length + 4 + 31) / 32) * 32;
+        byte[] out = new byte[paddedSize];
+        out[0] = (byte) (data.length >>> 24);
+        out[1] = (byte) (data.length >>> 16);
+        out[2] = (byte) (data.length >>> 8);
+        out[3] = (byte) data.length;
+        System.arraycopy(data, 0, out, 4, data.length);
+        return out;
+    }
+    
+    private static byte[] unpack(byte[] padded) {
+        int size = ((padded[0] & 0xFF) << 24) | ((padded[1] & 0xFF) << 16)
+                 | ((padded[2] & 0xFF) << 8) | (padded[3] & 0xFF);
+        return Arrays.copyOfRange(padded, 4, 4 + size);
+    }
+    
+    /**
      * Nettoie les ressources et efface les données sensibles
      */
     public void close() {
         keyStoreService.close();
         metadataCache.clear();
+        Arrays.fill(metadataEntryPassword, '\0');
         logger.debug("SecureKeyStorage fermé");
     }
     
     /**
-     * Classe interne pour stocker les métadonnées des clés
+     * Métadonnées d'une clé (jamais le matériel secret).
+     * Sérialisées au format Properties (UTF-8) avant chiffrement.
      */
     public static class KeyMetadata {
         private final String keyId;
         private final String algorithm;
-        private final com.tdsi.softhsm.model.enums.KeyType keyType;
-        private final java.time.LocalDateTime createdAt;
+        private final KeyType keyType;
+        private final LocalDateTime createdAt;
         private final String description;
+        private final String alias;
+        private final Integer keySize;
+        private final String owner;
+        private final KeyStatus status;
+        private final LocalDateTime expiresAt;
+        private final Set<KeyUsage> allowedUsages;
+        private final byte[] publicKey;
         
-        public KeyMetadata(String keyId, String algorithm, 
-                          com.tdsi.softhsm.model.enums.KeyType keyType,
-                          java.time.LocalDateTime createdAt, String description) {
+        public KeyMetadata(String keyId, String algorithm, KeyType keyType,
+                           LocalDateTime createdAt, String description) {
+            this(keyId, algorithm, keyType, createdAt, description,
+                 null, null, null, KeyStatus.ACTIVE, null, Collections.emptySet(), null);
+        }
+        
+        public KeyMetadata(String keyId, String algorithm, KeyType keyType,
+                           LocalDateTime createdAt, String description,
+                           String alias, Integer keySize, String owner, KeyStatus status,
+                           LocalDateTime expiresAt, Set<KeyUsage> allowedUsages, byte[] publicKey) {
             this.keyId = keyId;
             this.algorithm = algorithm;
             this.keyType = keyType;
             this.createdAt = createdAt;
             this.description = description;
+            this.alias = alias;
+            this.keySize = keySize;
+            this.owner = owner;
+            this.status = status != null ? status : KeyStatus.ACTIVE;
+            this.expiresAt = expiresAt;
+            EnumSet<KeyUsage> usages = EnumSet.noneOf(KeyUsage.class);
+            if (allowedUsages != null) {
+                usages.addAll(allowedUsages);
+            }
+            this.allowedUsages = Collections.unmodifiableSet(usages);
+            this.publicKey = publicKey != null ? publicKey.clone() : null;
         }
         
-        public String getKeyId() {
-            return keyId;
+        static KeyMetadata from(CryptographicKey key, byte[] publicKey) {
+            return new KeyMetadata(
+                key.getId(),
+                key.getAlgorithm().name(),
+                key.getKeyType(),
+                key.getCreatedAt(),
+                key.getDescription(),
+                key.getAlias(),
+                key.getKeySize() != null ? key.getKeySize() : key.getAlgorithm().getKeySize(),
+                key.getOwner(),
+                key.getStatus(),
+                key.getExpiresAt(),
+                key.getAllowedUsages(),
+                publicKey
+            );
         }
         
-        public String getAlgorithm() {
-            return algorithm;
+        byte[] serialize() {
+            Properties p = new Properties();
+            put(p, "keyId", keyId);
+            put(p, "algorithm", algorithm);
+            put(p, "keyType", keyType != null ? keyType.name() : null);
+            put(p, "createdAt", createdAt != null ? createdAt.toString() : null);
+            put(p, "description", description);
+            put(p, "alias", alias);
+            put(p, "keySize", keySize != null ? keySize.toString() : null);
+            put(p, "owner", owner);
+            put(p, "status", status.name());
+            put(p, "expiresAt", expiresAt != null ? expiresAt.toString() : null);
+            StringJoiner usages = new StringJoiner(",");
+            allowedUsages.forEach(u -> usages.add(u.name()));
+            put(p, "allowedUsages", usages.toString());
+            put(p, "publicKey", publicKey != null ? Base64.getEncoder().encodeToString(publicKey) : null);
+            try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                p.store(new java.io.OutputStreamWriter(out, StandardCharsets.UTF_8), null);
+                return out.toByteArray();
+            } catch (IOException e) {
+                throw new IllegalStateException(e);
+            }
         }
         
-        public com.tdsi.softhsm.model.enums.KeyType getKeyType() {
-            return keyType;
+        static KeyMetadata deserialize(byte[] data) throws IOException {
+            Properties p = new Properties();
+            p.load(new java.io.InputStreamReader(new ByteArrayInputStream(data), StandardCharsets.UTF_8));
+            Set<KeyUsage> usages = EnumSet.noneOf(KeyUsage.class);
+            String u = p.getProperty("allowedUsages", "");
+            for (String name : u.split(",")) {
+                if (!name.isBlank()) {
+                    usages.add(KeyUsage.valueOf(name.trim()));
+                }
+            }
+            String pk = p.getProperty("publicKey");
+            return new KeyMetadata(
+                p.getProperty("keyId"),
+                p.getProperty("algorithm"),
+                p.getProperty("keyType") != null ? KeyType.valueOf(p.getProperty("keyType")) : null,
+                p.getProperty("createdAt") != null ? LocalDateTime.parse(p.getProperty("createdAt")) : null,
+                p.getProperty("description"),
+                p.getProperty("alias"),
+                p.getProperty("keySize") != null ? Integer.valueOf(p.getProperty("keySize")) : null,
+                p.getProperty("owner"),
+                p.getProperty("status") != null ? KeyStatus.valueOf(p.getProperty("status")) : null,
+                p.getProperty("expiresAt") != null ? LocalDateTime.parse(p.getProperty("expiresAt")) : null,
+                usages,
+                pk != null ? Base64.getDecoder().decode(pk) : null
+            );
         }
         
-        public java.time.LocalDateTime getCreatedAt() {
-            return createdAt;
+        private static void put(Properties p, String k, String v) {
+            if (v != null) {
+                p.setProperty(k, v);
+            }
         }
         
-        public String getDescription() {
-            return description;
+        /**
+         * Nom JCA de l'algorithme (ex. "AES", "RSA", "EC") à partir du nom
+         * de l'énumération stocké (ex. "AES_256").
+         */
+        public String getJcaAlgorithmName() {
+            try {
+                return Algorithm.valueOf(algorithm).getAlgorithmName();
+            } catch (IllegalArgumentException | NullPointerException e) {
+                return algorithm;
+            }
         }
+        
+        public String getKeyId() { return keyId; }
+        public String getAlgorithm() { return algorithm; }
+        public KeyType getKeyType() { return keyType; }
+        public LocalDateTime getCreatedAt() { return createdAt; }
+        public String getDescription() { return description; }
+        public String getAlias() { return alias; }
+        public Integer getKeySize() { return keySize; }
+        public String getOwner() { return owner; }
+        public KeyStatus getStatus() { return status; }
+        public LocalDateTime getExpiresAt() { return expiresAt; }
+        public Set<KeyUsage> getAllowedUsages() { return allowedUsages; }
+        
+        /** Clé publique encodée X.509 (SubjectPublicKeyInfo), ou null. */
+        public byte[] getPublicKey() { return publicKey != null ? publicKey.clone() : null; }
+        public boolean hasPublicKey() { return publicKey != null; }
         
         @Override
         public String toString() {
             return "KeyMetadata{" +
                     "keyId='" + keyId + '\'' +
+                    ", alias='" + alias + '\'' +
                     ", algorithm='" + algorithm + '\'' +
                     ", keyType=" + keyType +
+                    ", status=" + status +
                     ", createdAt=" + createdAt +
-                    ", description='" + description + '\'' +
+                    ", expiresAt=" + expiresAt +
                     '}';
         }
     }

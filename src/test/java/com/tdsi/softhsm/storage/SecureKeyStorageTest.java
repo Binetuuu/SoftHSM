@@ -388,6 +388,66 @@ class SecureKeyStorageTest {
     }
     
     @Test
+    @DisplayName("Devrait conserver métadonnées complètes et clé publique après redémarrage")
+    void shouldPersistFullMetadataAndPublicKey() throws Exception {
+        java.security.KeyPairGenerator kpg = java.security.KeyPairGenerator.getInstance("EC");
+        kpg.initialize(256);
+        java.security.KeyPair pair = kpg.generateKeyPair();
+        SecretKey wrappedPrivate = new javax.crypto.spec.SecretKeySpec(
+            pair.getPrivate().getEncoded(), "EC");
+        
+        LocalDateTime expiry = LocalDateTime.now().plusDays(90).withNano(0);
+        CryptographicKey keyMetadata = CryptographicKey.builder()
+            .alias("ecc-signature-01")
+            .algorithm(Algorithm.ECC_P256)
+            .keyType(KeyType.KEY_PAIR)
+            .keySize(256)
+            .owner("alice")
+            .status(KeyStatus.ACTIVE)
+            .expiresAt(expiry)
+            .description("Clé de signature é à ç")
+            .allowedUsages(java.util.EnumSet.of(
+                com.tdsi.softhsm.model.enums.KeyUsage.SIGNING,
+                com.tdsi.softhsm.model.enums.KeyUsage.VERIFICATION))
+            .build();
+        
+        char[] keyPassword = "Key_P@ss123!".toCharArray();
+        secureStorage.storeKey(keyMetadata, wrappedPrivate, keyPassword, pair.getPublic());
+        secureStorage.close();
+        
+        SecureKeyStorage reopened = new SecureKeyStorage(tempKeystorePath, keystorePassword, masterPassword);
+        SecureKeyStorage.KeyMetadata m = reopened.getKeyMetadata(keyMetadata.getId());
+        assertEquals("ecc-signature-01", m.getAlias());
+        assertEquals("ECC_P256", m.getAlgorithm());
+        assertEquals(KeyType.KEY_PAIR, m.getKeyType());
+        assertEquals(256, m.getKeySize());
+        assertEquals("alice", m.getOwner());
+        assertEquals(KeyStatus.ACTIVE, m.getStatus());
+        assertEquals(expiry, m.getExpiresAt());
+        assertEquals("Clé de signature é à ç", m.getDescription());
+        assertEquals(2, m.getAllowedUsages().size());
+        assertArrayEquals(pair.getPublic().getEncoded(), m.getPublicKey());
+        assertEquals(1, reopened.getKeyCount());
+        
+        // La clé publique restaurée est utilisable
+        java.security.PublicKey restored = java.security.KeyFactory.getInstance("EC")
+            .generatePublic(new java.security.spec.X509EncodedKeySpec(m.getPublicKey()));
+        assertEquals(pair.getPublic(), restored);
+        
+        // La clé privée se déchiffre toujours
+        SecretKey back = reopened.retrieveKey(keyMetadata.getId(), keyPassword);
+        assertArrayEquals(pair.getPrivate().getEncoded(), back.getEncoded());
+        
+        // La suppression efface aussi les métadonnées persistées
+        reopened.deleteKey(keyMetadata.getId());
+        reopened.close();
+        SecureKeyStorage again = new SecureKeyStorage(tempKeystorePath, keystorePassword, masterPassword);
+        assertEquals(0, again.getKeyCount());
+        assertThrows(KeyStorageException.class, () -> again.getKeyMetadata(keyMetadata.getId()));
+        again.close();
+    }
+    
+    @Test
     @DisplayName("Devrait nettoyer les ressources à la fermeture")
     void shouldCleanupResourcesOnClose() throws Exception {
         // Ajouter une clé
