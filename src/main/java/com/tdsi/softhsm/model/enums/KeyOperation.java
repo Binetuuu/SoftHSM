@@ -73,7 +73,12 @@ public enum KeyOperation {
     /**
      * Gérer le KeyStore (sauvegarde, restauration, réinitialisation)
      */
-    MANAGE_KEYSTORE(UserRole.ADMIN, "Gérer le KeyStore");
+    MANAGE_KEYSTORE(UserRole.ADMIN, "Gérer le KeyStore"),
+    
+    /**
+     * Créer, bloquer, débloquer ou désactiver des comptes utilisateurs
+     */
+    MANAGE_USERS(UserRole.ADMIN, "Gérer les comptes utilisateurs");
     
     private final UserRole requiredRole;
     private final String description;

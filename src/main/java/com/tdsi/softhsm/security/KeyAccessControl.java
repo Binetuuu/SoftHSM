@@ -307,6 +307,17 @@ public class KeyAccessControl {
     }
     
     /**
+     * Enregistre un événement de sécurité dans le journal d'audit
+     * (connexion, échec, blocage, création de compte...).
+     *
+     * @param username utilisateur concerné
+     * @param event    description de l'événement (jamais un mot de passe)
+     */
+    public void logSecurityEvent(String username, String event) {
+        writeAuditLog(username != null ? username : "?", event);
+    }
+    
+    /**
      * Lit les dernières entrées du log d'audit
      * 
      * @param maxLines Nombre maximum de lignes à lire
