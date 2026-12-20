@@ -7,6 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -297,7 +298,7 @@ public class KeyAccessControl {
             String timestamp = LocalDateTime.now().format(LOG_DATE_FORMAT);
             String logEntry = String.format("[%s] User: %s | %s%n", timestamp, username, message);
             
-            Files.write(auditLogPath, logEntry.getBytes(), 
+            Files.write(auditLogPath, logEntry.getBytes(StandardCharsets.UTF_8), 
                 StandardOpenOption.CREATE, StandardOpenOption.APPEND);
             
         } catch (IOException e) {
@@ -317,7 +318,10 @@ public class KeyAccessControl {
             return new ArrayList<>();
         }
         
-        List<String> allLines = Files.readAllLines(auditLogPath);
+        // Lecture tolérante : les anciens journaux écrits avec l'encodage de la
+        // plate-forme (Windows-1252) ne doivent pas faire échouer la lecture.
+        String content = new String(Files.readAllBytes(auditLogPath), StandardCharsets.UTF_8);
+        List<String> allLines = new ArrayList<>(content.lines().toList());
         
         // Retourner les dernières lignes
         int start = Math.max(0, allLines.size() - maxLines);

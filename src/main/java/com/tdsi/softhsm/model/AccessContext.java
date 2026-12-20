@@ -92,7 +92,8 @@ public class AccessContext {
         sb.append("[").append(timestamp).append("] ");
         sb.append("User: ").append(user.getUsername());
         sb.append(" (").append(user.getRole()).append(") ");
-        sb.append("Operation: ").append(operation.getDescription());
+        sb.append("Operation: ").append(operation.name())
+          .append(" (").append(operation.getDescription()).append(")");
         if (keyId != null) {
             sb.append(" KeyId: ").append(keyId);
         }
