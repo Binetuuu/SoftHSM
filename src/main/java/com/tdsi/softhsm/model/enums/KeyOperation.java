@@ -36,6 +36,11 @@ public enum KeyOperation {
     VERIFY(UserRole.USER, "Vérifier une signature"),
     
     /**
+     * Calculer un secret partagé avec une autre clé publique (ECDH, X25519)
+     */
+    KEY_AGREEMENT(UserRole.USER, "Échange de clés (secret partagé)"),
+    
+    /**
      * Générer une nouvelle clé
      */
     GENERATE(UserRole.OPERATOR, "Générer une nouvelle clé"),
@@ -109,6 +114,11 @@ public enum KeyOperation {
      * @return true si l'utilisateur a les permissions nécessaires
      */
     public boolean isAllowedFor(UserRole userRole) {
+        if (this == AUDIT) {
+            // Séparation des tâches : ceux qui manipulent les clés (USER,
+            // OPERATOR) ne lisent pas le journal qui trace leurs actions.
+            return userRole == UserRole.AUDITOR || userRole == UserRole.ADMIN;
+        }
         return userRole.hasAccessLevel(this.requiredRole);
     }
 }

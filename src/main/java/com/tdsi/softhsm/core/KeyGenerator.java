@@ -276,8 +276,16 @@ public class KeyGenerator {
                 metadata.setAllowedUsages(Set.of(KeyUsage.KEY_AGREEMENT));
             } else if (algorithm == Algorithm.ED25519) {
                 metadata.setAllowedUsages(Set.of(KeyUsage.SIGNING, KeyUsage.VERIFICATION));
+            } else if (algorithm.getAlgorithmName().equals("EC")) {
+                // ECC : signature (ECDSA) et échange de clés (ECDH).
+                // ECC ne chiffre pas directement : on passe par ECDH puis AES.
+                metadata.setAllowedUsages(Set.of(
+                    KeyUsage.SIGNING,
+                    KeyUsage.VERIFICATION,
+                    KeyUsage.KEY_AGREEMENT
+                ));
             } else {
-                // RSA et ECC peuvent tout faire
+                // RSA : chiffrement (OAEP) et signature (PSS)
                 metadata.setAllowedUsages(Set.of(
                     KeyUsage.ENCRYPTION, 
                     KeyUsage.DECRYPTION,
