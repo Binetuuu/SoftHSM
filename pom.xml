@@ -23,6 +23,10 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <bouncycastle.version>1.77</bouncycastle.version>
         <argon2.version>2.11</argon2.version>
+        <!-- Programme lancé par "mvn exec:java" : le gestionnaire complet (avec connexion).
+             Pour l'ancien générateur du Module 1 seul :
+             mvn exec:java "-Dexec.mainClass=com.tdsi.softhsm.cli.KeyGeneratorCLI" -->
+        <exec.mainClass>com.tdsi.softhsm.cli.SecureKeyManagerCLI</exec.mainClass>
     </properties>
 
     <dependencies>
@@ -122,7 +126,7 @@
                 <artifactId>exec-maven-plugin</artifactId>
                 <version>3.1.0</version>
                 <configuration>
-                    <mainClass>com.tdsi.softhsm.cli.KeyGeneratorCLI</mainClass>
+                    <mainClass>${exec.mainClass}</mainClass>
                 </configuration>
             </plugin>
         </plugins>
