@@ -67,6 +67,11 @@ public class SecureKeyStorage {
      */
     private static final String META_ALIAS_PREFIX = "meta_";
     
+    /**
+     * Préfixe des enregistrements chiffrés génériques (ex. "rec_user_alice").
+     */
+    private static final String RECORD_ALIAS_PREFIX = "rec_";
+    
     private final KeyStoreService keyStoreService;
     private final KeyEncryptionService encryptionService;
     private final KeyDerivationService derivationService;
@@ -479,19 +484,8 @@ public class SecureKeyStorage {
     private void persistMetadata(KeyMetadata metadata) throws KeyStorageException {
         byte[] plain = metadata.serialize();
         try {
-            KeyEncryptionService.EncryptedData encrypted = encryptionService.encrypt(plain, masterKey);
-            byte[] combined = encrypted.toCombinedArray();
-            byte[] padded = pack(combined);
-            String metaAlias = META_ALIAS_PREFIX + metadata.getKeyId();
-            if (keyStoreService.containsAlias(metaAlias)) {
-                keyStoreService.deleteEntry(metaAlias);
-            }
-            keyStoreService.storeSecretKey(metaAlias,
-                new javax.crypto.spec.SecretKeySpec(padded, "AES"), metadataEntryPassword);
-            encrypted.clear();
-            Arrays.fill(combined, (byte) 0);
-            Arrays.fill(padded, (byte) 0);
-        } catch (KeyStoreException | EncryptionException e) {
+            storeEncryptedEntry(META_ALIAS_PREFIX + metadata.getKeyId(), plain);
+        } catch (KeyStorageException e) {
             throw new KeyStorageException("Échec de l'enregistrement des métadonnées : "
                 + metadata.getKeyId(), e);
         } finally {
@@ -504,9 +498,96 @@ public class SecureKeyStorage {
      * Une entrée illisible est ignorée (journalisée) sans bloquer le démarrage.
      */
     private void loadAllMetadata() throws KeyStorageException {
+        for (Map.Entry<String, byte[]> e : readEncryptedEntries(META_ALIAS_PREFIX).entrySet()) {
+            try {
+                KeyMetadata metadata = KeyMetadata.deserialize(e.getValue());
+                metadataCache.put(metadata.getKeyId(), metadata);
+            } catch (Exception ex) {
+                logger.warn("Métadonnées illisibles pour l'entrée {} : {}", e.getKey(), ex.getMessage());
+            } finally {
+                Arrays.fill(e.getValue(), (byte) 0);
+            }
+        }
+        logger.info("{} fiche(s) de métadonnées rechargée(s)", metadataCache.size());
+    }
+    
+    // ------------------------------------------------------------------
+    // Enregistrements chiffrés génériques (ex. comptes utilisateurs)
+    // ------------------------------------------------------------------
+    
+    /**
+     * Enregistre (ou remplace) un enregistrement chiffré par la KEK.
+     *
+     * @param category catégorie (ex. "user"), lettres minuscules uniquement
+     * @param id       identifiant dans la catégorie
+     * @param data     contenu en clair (non modifié par cette méthode)
+     */
+    public void storeRecord(String category, String id, byte[] data) throws KeyStorageException {
+        Objects.requireNonNull(data, "Les données ne peuvent pas être null");
+        storeEncryptedEntry(recordAlias(category, id), data);
+    }
+    
+    /**
+     * Lit tous les enregistrements d'une catégorie (contenu déchiffré).
+     *
+     * @return identifiant → contenu en clair
+     */
+    public Map<String, byte[]> loadRecords(String category) throws KeyStorageException {
+        String prefix = recordAlias(category, "");
+        Map<String, byte[]> result = new LinkedHashMap<>();
+        for (Map.Entry<String, byte[]> e : readEncryptedEntries(prefix).entrySet()) {
+            result.put(e.getKey().substring(prefix.length()), e.getValue());
+        }
+        return result;
+    }
+    
+    /** Supprime un enregistrement s'il existe. */
+    public void deleteRecord(String category, String id) throws KeyStorageException {
+        try {
+            String alias = recordAlias(category, id);
+            if (keyStoreService.containsAlias(alias)) {
+                keyStoreService.deleteEntry(alias);
+            }
+        } catch (KeyStoreException e) {
+            throw new KeyStorageException("Échec de la suppression de l'enregistrement", e);
+        }
+    }
+    
+    private static String recordAlias(String category, String id) {
+        Objects.requireNonNull(category, "La catégorie ne peut pas être null");
+        Objects.requireNonNull(id, "L'identifiant ne peut pas être null");
+        if (!category.matches("[a-z]+")) {
+            throw new IllegalArgumentException("Catégorie invalide : " + category);
+        }
+        // Les alias PKCS#12 sont insensibles à la casse : on travaille en minuscules
+        return RECORD_ALIAS_PREFIX + category + "_" + id.toLowerCase();
+    }
+    
+    /** Chiffre (AES-256-GCM, KEK) puis range une entrée dans le KeyStore. */
+    private void storeEncryptedEntry(String alias, byte[] plain) throws KeyStorageException {
+        try {
+            KeyEncryptionService.EncryptedData encrypted = encryptionService.encrypt(plain, masterKey);
+            byte[] combined = encrypted.toCombinedArray();
+            byte[] padded = pack(combined);
+            if (keyStoreService.containsAlias(alias)) {
+                keyStoreService.deleteEntry(alias);
+            }
+            keyStoreService.storeSecretKey(alias,
+                new javax.crypto.spec.SecretKeySpec(padded, "AES"), metadataEntryPassword);
+            encrypted.clear();
+            Arrays.fill(combined, (byte) 0);
+            Arrays.fill(padded, (byte) 0);
+        } catch (KeyStoreException | EncryptionException e) {
+            throw new KeyStorageException("Échec de l'enregistrement chiffré : " + alias, e);
+        }
+    }
+    
+    /** Lit et déchiffre toutes les entrées dont l'alias commence par le préfixe. */
+    private Map<String, byte[]> readEncryptedEntries(String prefix) throws KeyStorageException {
+        Map<String, byte[]> result = new LinkedHashMap<>();
         try {
             for (String alias : keyStoreService.listAliases()) {
-                if (!alias.startsWith(META_ALIAS_PREFIX)) {
+                if (!alias.startsWith(prefix)) {
                     continue;
                 }
                 try {
@@ -514,18 +595,15 @@ public class SecureKeyStorage {
                     byte[] combined = unpack(padded);
                     KeyEncryptionService.EncryptedData encrypted =
                         KeyEncryptionService.EncryptedData.fromCombinedArray(combined);
-                    byte[] plain = encryptionService.decrypt(encrypted, masterKey);
-                    KeyMetadata metadata = KeyMetadata.deserialize(plain);
-                    metadataCache.put(metadata.getKeyId(), metadata);
-                    Arrays.fill(plain, (byte) 0);
+                    result.put(alias, encryptionService.decrypt(encrypted, masterKey));
                     Arrays.fill(padded, (byte) 0);
                 } catch (Exception e) {
-                    logger.warn("Métadonnées illisibles pour l'entrée {} : {}", alias, e.getMessage());
+                    logger.warn("Entrée chiffrée illisible {} : {}", alias, e.getMessage());
                 }
             }
-            logger.info("{} fiche(s) de métadonnées rechargée(s)", metadataCache.size());
+            return result;
         } catch (KeyStoreException e) {
-            throw new KeyStorageException("Échec du chargement des métadonnées", e);
+            throw new KeyStorageException("Échec de la lecture des entrées chiffrées", e);
         }
     }
     

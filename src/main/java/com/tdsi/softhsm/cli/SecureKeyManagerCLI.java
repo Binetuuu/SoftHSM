@@ -1,14 +1,19 @@
 package com.tdsi.softhsm.cli;
 
+import com.tdsi.softhsm.auth.AuthenticationException;
+import com.tdsi.softhsm.auth.AuthenticationService;
+import com.tdsi.softhsm.auth.Session;
 import com.tdsi.softhsm.core.KeyGenerationRequest;
 import com.tdsi.softhsm.core.KeyGenerationResult;
 import com.tdsi.softhsm.core.KeyGenerator;
 import com.tdsi.softhsm.model.CryptographicKey;
 import com.tdsi.softhsm.model.User;
+import com.tdsi.softhsm.model.UserAccount;
 import com.tdsi.softhsm.model.enums.*;
 import com.tdsi.softhsm.security.KeyAccessControl;
 import com.tdsi.softhsm.security.PasswordValidator;
 import com.tdsi.softhsm.storage.KeyStorageException;
+import com.tdsi.softhsm.storage.KeyStoreUserAccountStore;
 import com.tdsi.softhsm.storage.SecureKeyStorage;
 
 import javax.crypto.SecretKey;
@@ -24,7 +29,8 @@ import java.util.Scanner;
 
 /**
  * Interface en ligne de commande pour le gestionnaire de clés sécurisé.
- * Intègre les Modules 1 et 2 : génération de clés + stockage sécurisé.
+ * Intègre les Modules 1, 2 et 11 : génération de clés, stockage sécurisé
+ * et authentification par mot de passe.
  */
 public class SecureKeyManagerCLI {
     
@@ -36,7 +42,12 @@ public class SecureKeyManagerCLI {
     
     private static SecureKeyStorage secureStorage;
     private static KeyAccessControl accessControl;
+    private static AuthenticationService authService;
+    private static Session session;
     private static User currentUser;
+    
+    /** Nombre de tentatives de connexion avant de quitter le programme. */
+    private static final int MAX_LOGIN_PROMPTS = 3;
     
     public static void main(String[] args) {
         printBanner();
@@ -61,6 +72,12 @@ public class SecureKeyManagerCLI {
                     afficherMenuPrincipal();
                     int choix = lireEntier("Votre choix: ");
                     
+                    // Toute action exige une session encore valide
+                    if (choix != 0 && !verifierSession()) {
+                        continuer = false;
+                        continue;
+                    }
+                    
                     switch (choix) {
                         case 1 -> genererEtStockerCle();
                         case 2 -> listerCles();
@@ -68,8 +85,11 @@ public class SecureKeyManagerCLI {
                         case 4 -> supprimerCle();
                         case 5 -> sauvegarderKeyStore();
                         case 6 -> afficherLogsAudit();
-                        case 7 -> changerUtilisateur();
+                        case 7 -> continuer = changerUtilisateur();
+                        case 8 -> changerMotDePasse();
+                        case 9 -> gererComptes();
                         case 0 -> {
+                            authService.logout(session);
                             System.out.println("\n Au revoir !");
                             continuer = false;
                         }
@@ -104,7 +124,7 @@ public class SecureKeyManagerCLI {
             ║                                                       ║
             ║        SoftHSM - Gestionnaire de Clés                 ║
             ║                                                       ║
-            ║     Modules 1 & 2 : Génération + Stockage Sécurisé    ║
+            ║  Modules 1, 2 & 11 : Génération, Stockage, Accès      ║
             ║              TDSI L3 - 2026                           ║
             ║                                                       ║
             ╚═══════════════════════════════════════════════════════╝
@@ -170,6 +190,10 @@ public class SecureKeyManagerCLI {
             // Initialiser le contrôle d'accès
             accessControl = new KeyAccessControl();
             
+            // Comptes utilisateurs : chiffrés par la KEK dans le même KeyStore
+            authService = new AuthenticationService(
+                new KeyStoreUserAccountStore(secureStorage), accessControl);
+            
             // Initialiser le générateur de clés avec le système de sécurité
             keyGenerator.initializeSecurity(secureStorage, accessControl);
             
@@ -195,45 +219,95 @@ public class SecureKeyManagerCLI {
         }
     }
     
+    /**
+     * Premier démarrage : création de l'administrateur, puis connexion.
+     */
     private static boolean authentifierUtilisateur() {
-        System.out.println("\n👤 AUTHENTIFICATION");
-        System.out.println("═".repeat(60));
-        
-        String username = lireChaine("Nom d'utilisateur: ");
-        
-        // Pour la démo, créer un utilisateur selon le nom
-        UserRole role = selectionnerRole();
-        
-        currentUser = new User(username, role);
-        accessControl.registerSession(currentUser);
-        
-        System.out.println("\n Authentifié en tant que : " + username + 
-                         " (Rôle: " + role.getDescription() + ")");
-        
-        return true;
+        try {
+            if (authService.needsInitialAdmin() && !creerAdministrateurInitial()) {
+                return false;
+            }
+            return seConnecter();
+        } catch (KeyStorageException e) {
+            System.err.println(" Erreur d'accès aux comptes : " + e.getMessage());
+            return false;
+        }
     }
     
-    private static UserRole selectionnerRole() {
-        System.out.println("\nRôles disponibles:");
-        System.out.println("1. ADMIN - Administrateur système (accès complet)");
-        System.out.println("2. OPERATOR - Opérateur de clés");
-        System.out.println("3. USER - Utilisateur standard");
-        System.out.println("4. AUDITOR - Auditeur (lecture seule)");
-        System.out.println("5. GUEST - Invité (accès minimal)");
+    private static boolean creerAdministrateurInitial() throws KeyStorageException {
+        System.out.println("\n PREMIER DÉMARRAGE : CRÉATION DU COMPTE ADMINISTRATEUR");
+        System.out.println("═".repeat(60));
+        System.out.println("Aucun compte n'existe encore. Créez le compte administrateur.");
+        System.out.println("Il pourra ensuite créer les autres comptes et leur attribuer un rôle.");
         
-        int choix = lireEntier("Sélectionnez votre rôle (1-5): ");
-        
-        return switch (choix) {
-            case 1 -> UserRole.ADMIN;
-            case 2 -> UserRole.OPERATOR;
-            case 3 -> UserRole.USER;
-            case 4 -> UserRole.AUDITOR;
-            case 5 -> UserRole.GUEST;
-            default -> {
-                System.out.println("Rôle invalide, USER par défaut");
-                yield UserRole.USER;
+        for (int essai = 0; essai < 3; essai++) {
+            String username = lireChaine("\nNom d'utilisateur administrateur: ");
+            char[] password = lireNouveauMotDePasse();
+            try {
+                UserAccount admin = authService.createInitialAdmin(username, password);
+                System.out.println("\n Compte administrateur '" + admin.getUsername() + "' créé.");
+                return true;
+            } catch (AuthenticationException e) {
+                System.out.println(" " + e.getMessage());
+            } finally {
+                Arrays.fill(password, ' ');
             }
-        };
+        }
+        System.out.println(" Création du compte administrateur abandonnée.");
+        return false;
+    }
+    
+    private static boolean seConnecter() throws KeyStorageException {
+        System.out.println("\n CONNEXION");
+        System.out.println("═".repeat(60));
+        
+        for (int essai = 1; essai <= MAX_LOGIN_PROMPTS; essai++) {
+            String username = lireChaine("Nom d'utilisateur: ");
+            char[] password = lireMotDePasse("Mot de passe: ");
+            try {
+                session = authService.login(username, password);
+                currentUser = session.getUser();
+                System.out.println("\n Connecté en tant que : " + currentUser.getUsername()
+                    + " (Rôle: " + currentUser.getRole().getDescription() + ")");
+                System.out.println(" La session expire après "
+                    + authService.getSessionTimeout().toMinutes() + " minutes d'inactivité.");
+                return true;
+            } catch (AuthenticationException e) {
+                System.out.println(" " + e.getMessage());
+                if (e.getReason() == AuthenticationException.Reason.ACCOUNT_LOCKED) {
+                    return false;
+                }
+                if (essai < MAX_LOGIN_PROMPTS) {
+                    System.out.println(" Nouvel essai (" + (essai + 1) + "/" + MAX_LOGIN_PROMPTS + ")\n");
+                }
+            } finally {
+                Arrays.fill(password, ' ');
+            }
+        }
+        return false;
+    }
+    
+    /**
+     * Vérifie la session avant une action ; propose de se reconnecter si elle a expiré.
+     *
+     * @return false si l'utilisateur n'a pas pu se reconnecter
+     */
+    private static boolean verifierSession() {
+        try {
+            authService.validateSession(session);
+            return true;
+        } catch (AuthenticationException e) {
+            System.out.println("\n " + e.getMessage());
+            try {
+                return seConnecter();
+            } catch (KeyStorageException ex) {
+                System.err.println(" Erreur d'accès aux comptes : " + ex.getMessage());
+                return false;
+            }
+        } catch (KeyStorageException e) {
+            System.err.println(" Erreur d'accès aux comptes : " + e.getMessage());
+            return false;
+        }
     }
     
     private static void afficherMenuPrincipal() {
@@ -247,7 +321,11 @@ public class SecureKeyManagerCLI {
         System.out.println("4.  Supprimer une clé");
         System.out.println("5.  Sauvegarder le KeyStore");
         System.out.println("6.  Afficher les logs d'audit");
-        System.out.println("7.  Changer d'utilisateur");
+        System.out.println("7.  Se déconnecter / changer d'utilisateur");
+        System.out.println("8.  Changer mon mot de passe");
+        if (accessControl.hasPermission(currentUser, KeyOperation.MANAGE_USERS)) {
+            System.out.println("9.  Gérer les comptes utilisateurs");
+        }
         System.out.println("0.  Quitter");
         System.out.println("═".repeat(60));
     }
@@ -625,13 +703,146 @@ public class SecureKeyManagerCLI {
         }
     }
     
-    private static void changerUtilisateur() {
-        if (currentUser != null) {
-            accessControl.unregisterSession(currentUser.getUserId());
+    /**
+     * Déconnexion puis nouvelle connexion.
+     *
+     * @return false si personne ne se reconnecte (fin du programme)
+     */
+    private static boolean changerUtilisateur() {
+        authService.logout(session);
+        System.out.println("\n Déconnecté.");
+        try {
+            return seConnecter();
+        } catch (KeyStorageException e) {
+            System.err.println(" Erreur d'accès aux comptes : " + e.getMessage());
+            return false;
         }
+    }
+    
+    private static void changerMotDePasse() {
+        System.out.println("\n CHANGEMENT DE MOT DE PASSE");
+        System.out.println("═".repeat(60));
+        char[] ancien = lireMotDePasse("Mot de passe actuel: ");
+        char[] nouveau = lireNouveauMotDePasse();
+        try {
+            authService.changePassword(session, ancien, nouveau);
+            System.out.println("\n Mot de passe modifié.");
+        } catch (AuthenticationException | KeyStorageException e) {
+            System.out.println(" " + e.getMessage());
+        } finally {
+            Arrays.fill(ancien, ' ');
+            Arrays.fill(nouveau, ' ');
+        }
+    }
+    
+    private static void gererComptes() {
+        if (!accessControl.hasPermission(currentUser, KeyOperation.MANAGE_USERS)) {
+            System.out.println(" Action réservée aux administrateurs.");
+            accessControl.logSecurityEvent(currentUser.getUsername(),
+                "ACCESS_DENIED: menu de gestion des comptes");
+            return;
+        }
+        System.out.println("\n GESTION DES COMPTES UTILISATEURS");
+        System.out.println("═".repeat(60));
+        System.out.println("1. Lister les comptes");
+        System.out.println("2. Créer un compte");
+        System.out.println("3. Débloquer un compte");
+        System.out.println("4. Désactiver un compte");
+        System.out.println("5. Réactiver un compte");
+        System.out.println("6. Réinitialiser le mot de passe d'un compte");
+        System.out.println("0. Retour");
+        int choix = lireEntier("Votre choix: ");
         
-        if (authentifierUtilisateur()) {
-            System.out.println("\n Utilisateur changé avec succès.");
+        try {
+            switch (choix) {
+                case 1 -> listerComptes();
+                case 2 -> {
+                    String username = lireChaine("Nom d'utilisateur (a-z, 0-9, . - _): ");
+                    UserRole role = choisirRole();
+                    char[] password = lireNouveauMotDePasse();
+                    try {
+                        UserAccount account = authService.createUser(session, username, password, role);
+                        System.out.println("\n Compte '" + account.getUsername() + "' créé avec le rôle "
+                            + role.getDescription() + ".");
+                    } finally {
+                        Arrays.fill(password, ' ');
+                    }
+                }
+                case 3 -> {
+                    String username = lireChaine("Compte à débloquer: ");
+                    authService.unlockUser(session, username);
+                    System.out.println(" Compte débloqué.");
+                }
+                case 4 -> {
+                    String username = lireChaine("Compte à désactiver: ");
+                    authService.setUserEnabled(session, username, false);
+                    System.out.println(" Compte désactivé.");
+                }
+                case 5 -> {
+                    String username = lireChaine("Compte à réactiver: ");
+                    authService.setUserEnabled(session, username, true);
+                    System.out.println(" Compte réactivé.");
+                }
+                case 6 -> {
+                    String username = lireChaine("Compte concerné: ");
+                    char[] password = lireNouveauMotDePasse();
+                    try {
+                        authService.resetPassword(session, username, password);
+                        System.out.println(" Mot de passe réinitialisé (compte débloqué).");
+                    } finally {
+                        Arrays.fill(password, ' ');
+                    }
+                }
+                case 0 -> { }
+                default -> System.out.println(" Choix invalide !");
+            }
+        } catch (AuthenticationException | KeyStorageException e) {
+            System.out.println(" " + e.getMessage());
+        }
+    }
+    
+    private static void listerComptes() throws AuthenticationException, KeyStorageException {
+        List<UserAccount> comptes = authService.listUsers(session);
+        LocalDateTime now = LocalDateTime.now();
+        System.out.printf("%n%-20s %-10s %-12s %-20s%n", "Utilisateur", "Rôle", "État", "Dernière connexion");
+        System.out.println("─".repeat(66));
+        for (UserAccount c : comptes) {
+            String etat = !c.isEnabled() ? "désactivé" : c.isLocked(now) ? "bloqué" : "actif";
+            String derniere = c.getLastLoginAt() != null ? c.getLastLoginAt().format(DATE_FORMATTER) : "jamais";
+            System.out.printf("%-20s %-10s %-12s %-20s%n", c.getUsername(), c.getRole().name(), etat, derniere);
+        }
+    }
+    
+    private static UserRole choisirRole() {
+        System.out.println("\nRôle du compte:");
+        System.out.println("1. ADMIN    - Administrateur système");
+        System.out.println("2. OPERATOR - Gestionnaire de clés");
+        System.out.println("3. USER     - Utilisateur standard");
+        System.out.println("4. AUDITOR  - Auditeur (lecture des journaux)");
+        System.out.println("5. GUEST    - Invité (consultation)");
+        int choix = lireEntier("Rôle (1-5): ");
+        return switch (choix) {
+            case 1 -> UserRole.ADMIN;
+            case 2 -> UserRole.OPERATOR;
+            case 4 -> UserRole.AUDITOR;
+            case 5 -> UserRole.GUEST;
+            default -> UserRole.USER;
+        };
+    }
+    
+    /** Saisie d'un nouveau mot de passe avec confirmation. */
+    private static char[] lireNouveauMotDePasse() {
+        System.out.println(" (12 caractères minimum, majuscule, minuscule, chiffre et caractère spécial)");
+        while (true) {
+            char[] p1 = lireMotDePasse("Nouveau mot de passe: ");
+            char[] p2 = lireMotDePasse("Confirmation: ");
+            if (Arrays.equals(p1, p2)) {
+                Arrays.fill(p2, ' ');
+                return p1;
+            }
+            System.out.println(" Les mots de passe ne correspondent pas.");
+            Arrays.fill(p1, ' ');
+            Arrays.fill(p2, ' ');
         }
     }
     
