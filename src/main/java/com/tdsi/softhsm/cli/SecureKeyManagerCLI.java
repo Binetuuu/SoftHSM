@@ -10,6 +10,9 @@ import com.tdsi.softhsm.model.CryptographicKey;
 import com.tdsi.softhsm.model.User;
 import com.tdsi.softhsm.model.UserAccount;
 import com.tdsi.softhsm.model.enums.*;
+import com.tdsi.softhsm.operations.KeyOperationException;
+import com.tdsi.softhsm.operations.KeyOperationService;
+import com.tdsi.softhsm.operations.OperationResult;
 import com.tdsi.softhsm.security.KeyAccessControl;
 import com.tdsi.softhsm.security.PasswordValidator;
 import com.tdsi.softhsm.storage.KeyStorageException;
@@ -23,14 +26,16 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
 import java.util.Scanner;
 
 /**
  * Interface en ligne de commande pour le gestionnaire de clés sécurisé.
- * Intègre les Modules 1, 2 et 11 : génération de clés, stockage sécurisé
- * et authentification par mot de passe.
+ * Intègre les Modules 1, 2, 6 et 11 : génération de clés, stockage sécurisé,
+ * utilisation des clés et authentification par mot de passe.
  */
 public class SecureKeyManagerCLI {
     
@@ -43,6 +48,7 @@ public class SecureKeyManagerCLI {
     private static SecureKeyStorage secureStorage;
     private static KeyAccessControl accessControl;
     private static AuthenticationService authService;
+    private static KeyOperationService operationService;
     private static Session session;
     private static User currentUser;
     
@@ -88,6 +94,7 @@ public class SecureKeyManagerCLI {
                         case 7 -> continuer = changerUtilisateur();
                         case 8 -> changerMotDePasse();
                         case 9 -> gererComptes();
+                        case 10 -> utiliserCle();
                         case 0 -> {
                             authService.logout(session);
                             System.out.println("\n Au revoir !");
@@ -124,7 +131,8 @@ public class SecureKeyManagerCLI {
             ║                                                       ║
             ║        SoftHSM - Gestionnaire de Clés                 ║
             ║                                                       ║
-            ║  Modules 1, 2 & 11 : Génération, Stockage, Accès      ║
+            ║ Modules 1, 2, 6 & 11 : Génération, Stockage,          ║
+            ║              Utilisation, Accès                       ║
             ║              TDSI L3 - 2026                           ║
             ║                                                       ║
             ╚═══════════════════════════════════════════════════════╝
@@ -193,6 +201,9 @@ public class SecureKeyManagerCLI {
             // Comptes utilisateurs : chiffrés par la KEK dans le même KeyStore
             authService = new AuthenticationService(
                 new KeyStoreUserAccountStore(secureStorage), accessControl);
+            
+            // Utilisation des clés (Module 6)
+            operationService = new KeyOperationService(secureStorage, accessControl, authService);
             
             // Initialiser le générateur de clés avec le système de sécurité
             keyGenerator.initializeSecurity(secureStorage, accessControl);
@@ -326,6 +337,7 @@ public class SecureKeyManagerCLI {
         if (accessControl.hasPermission(currentUser, KeyOperation.MANAGE_USERS)) {
             System.out.println("9.  Gérer les comptes utilisateurs");
         }
+        System.out.println("10. Utiliser une clé (chiffrer, signer, échanger)");
         System.out.println("0.  Quitter");
         System.out.println("═".repeat(60));
     }
@@ -413,7 +425,7 @@ public class SecureKeyManagerCLI {
                 request, currentUser, keyPassword);
             
             if (result.isSuccess()) {
-                System.out.println("\n✅ " + result.getMessage());
+                System.out.println("\n[OK] " + result.getMessage());
                 afficherMetadonneesCle(result.getMetadata());
                 System.out.printf("\n  Temps de génération: %d ms%n", result.getGenerationTimeMs());
             } else {
@@ -485,7 +497,7 @@ public class SecureKeyManagerCLI {
                 request, currentUser, keyPassword);
             
             if (result.isSuccess()) {
-                System.out.println("\n✅ " + result.getMessage());
+                System.out.println("\n[OK] " + result.getMessage());
                 afficherMetadonneesCle(result.getMetadata());
                 System.out.printf("\n Temps de génération: %d ms%n", result.getGenerationTimeMs());
             } else {
@@ -843,6 +855,221 @@ public class SecureKeyManagerCLI {
             System.out.println(" Les mots de passe ne correspondent pas.");
             Arrays.fill(p1, ' ');
             Arrays.fill(p2, ' ');
+        }
+    }
+    
+    // ------------------------------------------------------------------
+    // Module 6 : utilisation des clés
+    // ------------------------------------------------------------------
+    
+    private static void utiliserCle() {
+        System.out.println("\n UTILISATION D'UNE CLÉ");
+        System.out.println("═".repeat(60));
+        System.out.println("1. Chiffrer            (AES, ChaCha20, RSA)");
+        System.out.println("2. Déchiffrer          (AES, ChaCha20, RSA)");
+        System.out.println("3. Signer              (RSA, ECC, Ed25519)");
+        System.out.println("4. Vérifier une signature");
+        System.out.println("5. Échange de clés     (ECDH, X25519)");
+        System.out.println("6. Afficher la clé publique d'une clé");
+        System.out.println("0. Retour");
+        int choix = lireEntier("Votre choix: ");
+        
+        try {
+            switch (choix) {
+                case 1 -> operationChiffrer();
+                case 2 -> operationDechiffrer();
+                case 3 -> operationSigner();
+                case 4 -> operationVerifier();
+                case 5 -> operationEchangeCles();
+                case 6 -> afficherClePublique();
+                case 0 -> { }
+                default -> System.out.println(" Choix invalide !");
+            }
+        } catch (KeyOperationException e) {
+            System.out.println("\n Refusé : " + e.getMessage());
+        } catch (Exception e) {
+            System.out.println("\n Erreur : " + e.getMessage());
+        }
+    }
+    
+    private static void operationChiffrer() throws Exception {
+        String keyId = lireChaine("ID de la clé: ");
+        Donnees entree = lireDonnees("Données à chiffrer");
+        if (entree == null) return;
+        char[] pwd = clePubliqueSuffit(keyId) ? null : lireMotDePasse("Mot de passe de la clé: ");
+        try {
+            OperationResult r = operationService.encrypt(session, keyId, pwd, entree.octets());
+            afficherResultat(r);
+            ecrireSortie(r.getOutput(), entree, ".enc", "Données chiffrées (Base64)");
+        } finally {
+            effacer(pwd);
+        }
+    }
+    
+    private static void operationDechiffrer() throws Exception {
+        String keyId = lireChaine("ID de la clé: ");
+        Donnees entree = lireDonneesBinaires("Données chiffrées");
+        if (entree == null) return;
+        char[] pwd = lireMotDePasse("Mot de passe de la clé: ");
+        try {
+            OperationResult r = operationService.decrypt(session, keyId, pwd, entree.octets());
+            afficherResultat(r);
+            if (entree.fichier() != null) {
+                Path sortie = Paths.get(entree.fichier().toString().replaceAll("\\.enc$", "") + ".dec");
+                Files.write(sortie, r.getOutput());
+                System.out.println(" Données déchiffrées écrites dans : " + sortie.toAbsolutePath());
+            } else {
+                System.out.println("\n Texte déchiffré :");
+                System.out.println(" " + new String(r.getOutput(), StandardCharsets.UTF_8));
+            }
+        } finally {
+            effacer(pwd);
+        }
+    }
+    
+    private static void operationSigner() throws Exception {
+        String keyId = lireChaine("ID de la clé: ");
+        Donnees entree = lireDonnees("Données à signer");
+        if (entree == null) return;
+        char[] pwd = lireMotDePasse("Mot de passe de la clé: ");
+        try {
+            OperationResult r = operationService.sign(session, keyId, pwd, entree.octets());
+            afficherResultat(r);
+            ecrireSortie(r.getOutput(), entree, ".sig", "Signature (Base64)");
+        } finally {
+            effacer(pwd);
+        }
+    }
+    
+    private static void operationVerifier() throws Exception {
+        String keyId = lireChaine("ID de la clé: ");
+        Donnees donnees = lireDonnees("Données signées");
+        if (donnees == null) return;
+        Donnees signature = lireDonneesBinaires("Signature");
+        if (signature == null) return;
+        System.out.println(" (La vérification utilise la clé publique : aucun mot de passe nécessaire.)");
+        OperationResult r = operationService.verify(session, keyId, donnees.octets(), signature.octets());
+        afficherResultat(r);
+        System.out.println(r.isSignatureValid()
+            ? "\n [OK] SIGNATURE VALIDE : les données sont intactes et viennent du détenteur de la clé."
+            : "\n [ECHEC] SIGNATURE INVALIDE : données modifiées, mauvaise clé ou signature falsifiée.");
+    }
+    
+    private static void operationEchangeCles() throws Exception {
+        String keyId = lireChaine("ID de VOTRE clé (ECC ou X25519): ");
+        System.out.println("\nClé publique du correspondant :");
+        System.out.println("1. Une autre clé stockée dans SoftHSM (saisir son ID)");
+        System.out.println("2. Coller une clé publique en Base64");
+        int choix = lireEntier("Choix (1-2): ");
+        byte[] pairPublic;
+        if (choix == 2) {
+            pairPublic = decoderBase64(lireChaine("Clé publique (Base64): "));
+            if (pairPublic == null) return;
+        } else {
+            pairPublic = operationService.getPublicKey(session, lireChaine("ID de la clé du correspondant: "));
+        }
+        char[] pwd = lireMotDePasse("Mot de passe de VOTRE clé: ");
+        try {
+            OperationResult r = operationService.keyAgreement(session, keyId, pwd, pairPublic);
+            afficherResultat(r);
+            System.out.println("\n Clé de session partagée (AES-256, Base64) :");
+            System.out.println(" " + r.getOutputBase64());
+            System.out.println(" Le correspondant obtient exactement la même valeur avec SA clé privée");
+            System.out.println(" et VOTRE clé publique, sans que le secret ait circulé.");
+        } finally {
+            effacer(pwd);
+        }
+    }
+    
+    private static void afficherClePublique() throws Exception {
+        String keyId = lireChaine("ID de la clé: ");
+        byte[] pub = operationService.getPublicKey(session, keyId);
+        System.out.println("\n Clé publique (X.509, Base64) — peut être transmise librement :");
+        System.out.println(" " + Base64.getEncoder().encodeToString(pub));
+    }
+    
+    /** RSA : le chiffrement n'utilise que la clé publique. */
+    private static boolean clePubliqueSuffit(String keyId) {
+        try {
+            return secureStorage.getKeyMetadata(keyId).getAlgorithm().startsWith("RSA");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+    
+    private static void afficherResultat(OperationResult r) {
+        System.out.println("\n RÉSULTAT");
+        System.out.println("─".repeat(60));
+        System.out.printf("  Mécanisme : %s%n", r.getMechanism());
+        System.out.printf("  Durée     : %.2f ms%n", r.getDurationMillis());
+        if (r.getOutput() != null) {
+            System.out.printf("  Taille    : %d octets%n", r.getOutput().length);
+        }
+    }
+    
+    /** Données lues, et le fichier d'origine s'il y en a un. */
+    private record Donnees(byte[] octets, Path fichier) { }
+    
+    /** Texte saisi (UTF-8) ou contenu d'un fichier. */
+    private static Donnees lireDonnees(String quoi) throws Exception {
+        System.out.println("\n" + quoi + " :");
+        System.out.println("1. Saisir un texte");
+        System.out.println("2. Lire un fichier");
+        int choix = lireEntier("Choix (1-2): ");
+        if (choix == 2) {
+            return lireFichier();
+        }
+        String texte = lireChaine("Texte: ");
+        return new Donnees(texte.getBytes(StandardCharsets.UTF_8), null);
+    }
+    
+    /** Base64 collé ou contenu brut d'un fichier (chiffré, signature). */
+    private static Donnees lireDonneesBinaires(String quoi) throws Exception {
+        System.out.println("\n" + quoi + " :");
+        System.out.println("1. Coller la valeur en Base64");
+        System.out.println("2. Lire un fichier");
+        int choix = lireEntier("Choix (1-2): ");
+        if (choix == 2) {
+            return lireFichier();
+        }
+        byte[] octets = decoderBase64(lireChaine("Valeur (Base64): "));
+        return octets != null ? new Donnees(octets, null) : null;
+    }
+    
+    private static Donnees lireFichier() throws Exception {
+        Path chemin = Paths.get(lireChaine("Chemin du fichier: ").replace("\"", ""));
+        if (!Files.isRegularFile(chemin)) {
+            System.out.println(" Fichier introuvable : " + chemin.toAbsolutePath());
+            return null;
+        }
+        return new Donnees(Files.readAllBytes(chemin), chemin);
+    }
+    
+    private static byte[] decoderBase64(String valeur) {
+        try {
+            return Base64.getDecoder().decode(valeur.replaceAll("\\s", ""));
+        } catch (IllegalArgumentException e) {
+            System.out.println(" Valeur Base64 invalide.");
+            return null;
+        }
+    }
+    
+    /** Affiche le résultat en Base64 et, pour un fichier, l'écrit à côté. */
+    private static void ecrireSortie(byte[] octets, Donnees entree, String extension, String libelle)
+            throws Exception {
+        if (entree.fichier() != null) {
+            Path sortie = Paths.get(entree.fichier().toString() + extension);
+            Files.write(sortie, octets);
+            System.out.println(" Résultat écrit dans : " + sortie.toAbsolutePath());
+        } else {
+            System.out.println("\n " + libelle + " :");
+            System.out.println(" " + Base64.getEncoder().encodeToString(octets));
+        }
+    }
+    
+    private static void effacer(char[] motDePasse) {
+        if (motDePasse != null) {
+            Arrays.fill(motDePasse, ' ');
         }
     }
     

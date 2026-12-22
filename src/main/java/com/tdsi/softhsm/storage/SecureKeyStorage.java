@@ -530,7 +530,7 @@ public class SecureKeyStorage {
     /**
      * Lit tous les enregistrements d'une catégorie (contenu déchiffré).
      *
-     * @return identifiant → contenu en clair
+     * @return identifiant -> contenu en clair
      */
     public Map<String, byte[]> loadRecords(String category) throws KeyStorageException {
         String prefix = recordAlias(category, "");
