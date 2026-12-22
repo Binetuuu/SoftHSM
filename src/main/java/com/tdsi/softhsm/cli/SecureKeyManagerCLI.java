@@ -10,6 +10,9 @@ import com.tdsi.softhsm.model.CryptographicKey;
 import com.tdsi.softhsm.model.User;
 import com.tdsi.softhsm.model.UserAccount;
 import com.tdsi.softhsm.model.enums.*;
+import com.tdsi.softhsm.operations.FileOperationService;
+import com.tdsi.softhsm.operations.FileRecord;
+import com.tdsi.softhsm.operations.FileRegistry;
 import com.tdsi.softhsm.operations.KeyOperationException;
 import com.tdsi.softhsm.operations.KeyOperationService;
 import com.tdsi.softhsm.operations.OperationResult;
@@ -49,6 +52,7 @@ public class SecureKeyManagerCLI {
     private static KeyAccessControl accessControl;
     private static AuthenticationService authService;
     private static KeyOperationService operationService;
+    private static FileOperationService fileService;
     private static Session session;
     private static User currentUser;
     
@@ -204,6 +208,10 @@ public class SecureKeyManagerCLI {
             
             // Utilisation des clés (Module 6)
             operationService = new KeyOperationService(secureStorage, accessControl, authService);
+            
+            // Fichiers produits : dossier de travail + registre chiffré par la KEK
+            fileService = new FileOperationService(operationService, new FileRegistry(secureStorage),
+                secureStorage, authService, Paths.get("fichiers"));
             
             // Initialiser le générateur de clés avec le système de sécurité
             keyGenerator.initializeSecurity(secureStorage, accessControl);
@@ -871,6 +879,7 @@ public class SecureKeyManagerCLI {
         System.out.println("4. Vérifier une signature");
         System.out.println("5. Échange de clés     (ECDH, X25519)");
         System.out.println("6. Afficher la clé publique d'une clé");
+        System.out.println("7. Mes fichiers (chiffrés, déchiffrés, signés)");
         System.out.println("0. Retour");
         int choix = lireEntier("Votre choix: ");
         
@@ -882,6 +891,7 @@ public class SecureKeyManagerCLI {
                 case 4 -> operationVerifier();
                 case 5 -> operationEchangeCles();
                 case 6 -> afficherClePublique();
+                case 7 -> mesFichiers();
                 case 0 -> { }
                 default -> System.out.println(" Choix invalide !");
             }
@@ -898,6 +908,12 @@ public class SecureKeyManagerCLI {
         if (entree == null) return;
         char[] pwd = clePubliqueSuffit(keyId) ? null : lireMotDePasse("Mot de passe de la clé: ");
         try {
+            if (entree.fichier() != null) {
+                FileOperationService.FileResult fr = fileService.encryptFile(session, keyId, pwd, entree.fichier());
+                afficherResultat(fr.operation());
+                afficherFichierCree(fr.record());
+                return;
+            }
             OperationResult r = operationService.encrypt(session, keyId, pwd, entree.octets());
             afficherResultat(r);
             ecrireSortie(r.getOutput(), entree, ".enc", "Données chiffrées (Base64)");
@@ -912,13 +928,15 @@ public class SecureKeyManagerCLI {
         if (entree == null) return;
         char[] pwd = lireMotDePasse("Mot de passe de la clé: ");
         try {
+            if (entree.fichier() != null) {
+                FileOperationService.FileResult fr = fileService.decryptFile(session, keyId, pwd, entree.fichier());
+                afficherResultat(fr.operation());
+                afficherFichierCree(fr.record());
+                return;
+            }
             OperationResult r = operationService.decrypt(session, keyId, pwd, entree.octets());
             afficherResultat(r);
-            if (entree.fichier() != null) {
-                Path sortie = Paths.get(entree.fichier().toString().replaceAll("\\.enc$", "") + ".dec");
-                Files.write(sortie, r.getOutput());
-                System.out.println(" Données déchiffrées écrites dans : " + sortie.toAbsolutePath());
-            } else {
+            {
                 System.out.println("\n Texte déchiffré :");
                 System.out.println(" " + new String(r.getOutput(), StandardCharsets.UTF_8));
             }
@@ -933,6 +951,12 @@ public class SecureKeyManagerCLI {
         if (entree == null) return;
         char[] pwd = lireMotDePasse("Mot de passe de la clé: ");
         try {
+            if (entree.fichier() != null) {
+                FileOperationService.FileResult fr = fileService.signFile(session, keyId, pwd, entree.fichier());
+                afficherResultat(fr.operation());
+                afficherFichierCree(fr.record());
+                return;
+            }
             OperationResult r = operationService.sign(session, keyId, pwd, entree.octets());
             afficherResultat(r);
             ecrireSortie(r.getOutput(), entree, ".sig", "Signature (Base64)");
@@ -949,6 +973,10 @@ public class SecureKeyManagerCLI {
         if (signature == null) return;
         System.out.println(" (La vérification utilise la clé publique : aucun mot de passe nécessaire.)");
         OperationResult r = operationService.verify(session, keyId, donnees.octets(), signature.octets());
+        afficherVerification(r);
+    }
+    
+    private static void afficherVerification(OperationResult r) {
         afficherResultat(r);
         System.out.println(r.isSignatureValid()
             ? "\n [OK] SIGNATURE VALIDE : les données sont intactes et viennent du détenteur de la clé."
@@ -986,6 +1014,141 @@ public class SecureKeyManagerCLI {
         byte[] pub = operationService.getPublicKey(session, keyId);
         System.out.println("\n Clé publique (X.509, Base64) — peut être transmise librement :");
         System.out.println(" " + Base64.getEncoder().encodeToString(pub));
+    }
+    
+    /** Affiche le fichier produit et rappelle la liste « Mes fichiers ». */
+    private static void afficherFichierCree(FileRecord record) {
+        System.out.println("\n Fichier créé : " + record.getFile());
+        System.out.println(" (Retrouvez-le dans le menu 10 > 7. Mes fichiers)");
+    }
+    
+    /** Menu « Mes fichiers » : liste numérotée et actions sur un fichier. */
+    private static void mesFichiers() throws Exception {
+        List<FileRecord> fichiers = fileService.listFiles(session);
+        boolean admin = currentUser.getRole() == UserRole.ADMIN;
+        
+        System.out.println("\n MES FICHIERS" + (admin ? " (administrateur : tous les utilisateurs)" : ""));
+        System.out.println(" Dossier de travail : " + fileService.getWorkDir());
+        System.out.println("─".repeat(96));
+        if (fichiers.isEmpty()) {
+            System.out.println(" Aucun fichier pour l'instant.");
+            System.out.println(" Chiffrez ou signez un fichier (choix « 2. Lire un fichier ») pour le voir ici.");
+            return;
+        }
+        System.out.printf(" %-3s %-28s %-10s %-16s %-10s %-17s %s%n",
+            "N°", "Fichier", "Type", "Clé", "Par", "Date", "Taille");
+        System.out.println("─".repeat(96));
+        for (int i = 0; i < fichiers.size(); i++) {
+            FileRecord f = fichiers.get(i);
+            String nom = tronquer(f.getFile().getFileName().toString(), 28);
+            String cle = tronquer(f.getKeyAlias() != null ? f.getKeyAlias() : f.getKeyId(), 16);
+            String taille = f.exists() ? formaterTaille(f.getSize()) : "ABSENT";
+            System.out.printf(" %-3d %-28s %-10s %-16s %-10s %-17s %s%n", i + 1, nom,
+                f.getKind().getLabel(), cle, tronquer(f.getOwner(), 10),
+                f.getCreatedAt().format(DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm")), taille);
+        }
+        
+        int n = lireEntierOuZero("\nNuméro du fichier (0 = retour): ");
+        if (n < 1 || n > fichiers.size()) {
+            return;
+        }
+        actionSurFichier(fichiers.get(n - 1));
+    }
+    
+    private static void actionSurFichier(FileRecord f) throws Exception {
+        System.out.println("\n " + f.getFile());
+        if (f.getSource() != null) {
+            System.out.println(" Fichier d'origine : " + f.getSource());
+        }
+        if (!f.exists()) {
+            System.out.println(" Ce fichier n'existe plus sur le disque.");
+        }
+        String action = switch (f.getKind()) {
+            case ENCRYPTED -> "Déchiffrer ce fichier";
+            case SIGNATURE -> "Vérifier cette signature";
+            case DECRYPTED -> "Afficher le contenu";
+        };
+        System.out.println("\n1. " + action);
+        System.out.println("2. Retirer de la liste (le fichier reste sur le disque)");
+        System.out.println("3. Supprimer le fichier du disque");
+        System.out.println("0. Retour");
+        int choix = lireEntierOuZero("Votre choix: ");
+        
+        switch (choix) {
+            case 1 -> {
+                if (!f.exists()) {
+                    System.out.println(" Impossible : le fichier n'existe plus.");
+                    return;
+                }
+                switch (f.getKind()) {
+                    case ENCRYPTED -> {
+                        System.out.println(" Clé utilisée : " + (f.getKeyAlias() != null ? f.getKeyAlias() : f.getKeyId()));
+                        char[] pwd = lireMotDePasse("Mot de passe de la clé: ");
+                        try {
+                            FileOperationService.FileResult fr =
+                                fileService.decryptFile(session, f.getKeyId(), pwd, f.getFile());
+                            afficherResultat(fr.operation());
+                            afficherFichierCree(fr.record());
+                        } finally {
+                            effacer(pwd);
+                        }
+                    }
+                    case SIGNATURE -> {
+                        Path donnees = f.getSource();
+                        if (donnees == null || !Files.isRegularFile(donnees)) {
+                            System.out.println(" Fichier signé introuvable : " + donnees);
+                            Donnees autre = lireFichier();
+                            if (autre == null) return;
+                            donnees = autre.fichier();
+                        }
+                        System.out.println(" Vérification de " + donnees.getFileName()
+                            + " avec la clé publique de " + f.getKeyAlias());
+                        afficherVerification(fileService.verifyFile(session, f.getKeyId(), donnees, f.getFile()));
+                    }
+                    case DECRYPTED -> {
+                        byte[] contenu = Files.readAllBytes(f.getFile());
+                        String texte = new String(contenu, StandardCharsets.UTF_8);
+                        System.out.println("\n Contenu (" + contenu.length + " octets) :");
+                        System.out.println("─".repeat(60));
+                        System.out.println(texte.length() > 2000 ? texte.substring(0, 2000) + "\n[...]" : texte);
+                    }
+                }
+            }
+            case 2 -> {
+                fileService.forget(session, f, false);
+                System.out.println(" Retiré de la liste.");
+            }
+            case 3 -> {
+                if (lireOuiNon(" Supprimer définitivement " + f.getFile().getFileName() + " ? (o/n): ")) {
+                    fileService.forget(session, f, true);
+                    System.out.println(" Fichier supprimé.");
+                } else {
+                    System.out.println(" Suppression annulée.");
+                }
+            }
+            default -> { }
+        }
+    }
+    
+    /** Comme lireEntier, mais une saisie vide ou invalide vaut 0 (retour). */
+    private static int lireEntierOuZero(String prompt) {
+        String s = lireChaine(prompt);
+        try {
+            return s.isEmpty() ? 0 : Integer.parseInt(s);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+    
+    private static String tronquer(String s, int max) {
+        if (s == null) return "-";
+        return s.length() <= max ? s : s.substring(0, max - 1) + "…";
+    }
+    
+    private static String formaterTaille(long octets) {
+        if (octets < 1024) return octets + " o";
+        if (octets < 1024 * 1024) return String.format("%.1f Ko", octets / 1024.0);
+        return String.format("%.1f Mo", octets / (1024.0 * 1024));
     }
     
     /** RSA : le chiffrement n'utilise que la clé publique. */
