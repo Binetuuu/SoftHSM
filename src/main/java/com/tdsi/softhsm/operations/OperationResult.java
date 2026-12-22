@@ -16,9 +16,16 @@ public class OperationResult {
     private final byte[] output;
     private final Boolean signatureValid;
     private final long durationMicros;
+    private final String warning;
 
     OperationResult(KeyOperation operation, String keyId, String mechanism,
                     byte[] output, Boolean signatureValid, long durationMicros) {
+        this(operation, keyId, mechanism, output, signatureValid, durationMicros, null);
+    }
+
+    OperationResult(KeyOperation operation, String keyId, String mechanism,
+                    byte[] output, Boolean signatureValid, long durationMicros, String warning) {
+        this.warning = warning;
         this.operation = operation;
         this.keyId = keyId;
         this.mechanism = mechanism;
@@ -46,4 +53,7 @@ public class OperationResult {
     public long getDurationMicros() { return durationMicros; }
 
     public double getDurationMillis() { return durationMicros / 1000.0; }
+
+    /** Avertissement éventuel (ex. clé expirée utilisée pour d'anciennes données), ou null. */
+    public String getWarning() { return warning; }
 }
