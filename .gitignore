@@ -46,3 +46,5 @@ Thumbs.db
 *.pdf
 *.docx
 *.html
+# Fichiers chiffres, dechiffres et signes produits par la CLI
+fichiers/
