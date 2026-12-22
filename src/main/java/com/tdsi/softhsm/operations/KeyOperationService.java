@@ -359,20 +359,45 @@ public class KeyOperationService {
         }
     }
 
+    /**
+     * Statut et expiration (NIST SP 800-57) :
+     * <ul>
+     *   <li>active, non expirée : tout est permis ;</li>
+     *   <li>archivée, expirée, remplacée, ou date d'expiration dépassée : seulement
+     *       déchiffrer et vérifier (accès aux anciennes données), jamais protéger
+     *       de nouvelles données ;</li>
+     *   <li>désactivée, compromise, perdue, inutilisable, supprimée : tout est refusé.</li>
+     * </ul>
+     */
     private void checkStatus(KeyMetadata meta, KeyOperation op) throws KeyOperationException {
         KeyStatus status = meta.getStatus();
-        boolean archivedButAllowed = status == KeyStatus.ARCHIVED
-            && (op == KeyOperation.DECRYPT || op == KeyOperation.VERIFY);
-        if (status != KeyStatus.ACTIVE && !archivedButAllowed) {
+        boolean readOp = op == KeyOperation.DECRYPT || op == KeyOperation.VERIFY;
+        if (status != KeyStatus.ACTIVE && !(status.isReadOnly() && readOp)) {
+            String hint = status.isReadOnly()
+                ? " Elle ne sert plus qu'à déchiffrer d'anciennes données et vérifier d'anciennes signatures."
+                : status.isTerminal() ? " Ce blocage est définitif." : "";
             throw new KeyOperationException(Reason.KEY_NOT_USABLE,
-                "La clé " + label(meta) + " a le statut « " + status.getDisplayName()
-                + " » : elle ne peut pas être utilisée pour cette opération.");
+                "La clé " + label(meta) + " a le statut « " + status.getLabel()
+                + " » : elle ne peut pas être utilisée pour cette opération." + hint);
         }
-        if (meta.getExpiresAt() != null && LocalDateTime.now(clock).isAfter(meta.getExpiresAt())) {
+        if (meta.isPastExpiry(LocalDateTime.now(clock)) && !readOp) {
             throw new KeyOperationException(Reason.KEY_NOT_USABLE,
                 "La clé " + label(meta) + " a expiré le " + meta.getExpiresAt().toLocalDate()
-                + " : elle ne peut plus être utilisée.");
+                + " : elle ne peut plus chiffrer ni signer (seulement déchiffrer et vérifier"
+                + " d'anciennes données).");
         }
+    }
+    
+    /** Avertissement affiché quand une clé en fin de vie sert encore à lire d'anciennes données. */
+    private String endOfLifeWarning(KeyMetadata meta) {
+        if (meta.getStatus().isReadOnly()) {
+            return "Clé « " + meta.getStatus().getLabel() + " » : utilisée seulement pour d'anciennes données.";
+        }
+        if (meta.isPastExpiry(LocalDateTime.now(clock))) {
+            return "Clé expirée le " + meta.getExpiresAt().toLocalDate()
+                + " : utilisée seulement pour d'anciennes données.";
+        }
+        return null;
     }
 
     private KeyMetadata metadata(String keyId) throws KeyOperationException {
@@ -527,10 +552,13 @@ public class KeyOperationService {
         String detail = op == KeyOperation.VERIFY
             ? (Boolean.TRUE.equals(valid) ? "signature VALIDE" : "signature INVALIDE")
             : "OK";
+        String warning = endOfLifeWarning(meta);
         accessControl.logSecurityEvent(session.getUsername(), String.format(
-            "KEY_OPERATION: %s %s | clé %s (%s) | %s | %.2f ms",
-            op.name(), detail, meta.getKeyId(), meta.getAlgorithm(), mechanism, micros / 1000.0));
-        return new OperationResult(op, meta.getKeyId(), mechanism, out, valid, micros);
+            "KEY_OPERATION: %s %s | clé %s (%s) | %s | %.2f ms%s",
+            op.name(), detail, meta.getKeyId(), meta.getAlgorithm(), mechanism, micros / 1000.0,
+            warning != null ? " | clé en fin de vie (" + meta.getStatus().name()
+                + (meta.isPastExpiry(LocalDateTime.now(clock)) ? ", expirée" : "") + ")" : ""));
+        return new OperationResult(op, meta.getKeyId(), mechanism, out, valid, micros, warning);
     }
 
     private KeyOperationException failure(Session session, KeyMetadata meta, KeyOperation op,

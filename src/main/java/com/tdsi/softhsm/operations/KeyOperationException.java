@@ -14,6 +14,8 @@ public class KeyOperationException extends Exception {
         KEY_NOT_FOUND,
         /** Statut ou date d'expiration interdisant l'usage */
         KEY_NOT_USABLE,
+        /** Changement de statut interdit (ex. réactiver une clé compromise) */
+        INVALID_TRANSITION,
         /** Usage non autorisé pour cette clé (ex. signer avec X25519) */
         USAGE_NOT_ALLOWED,
         /** Opération impossible avec cet algorithme */
