@@ -425,7 +425,7 @@ public class SecureKeyManagerCLI {
                 request, currentUser, keyPassword);
             
             if (result.isSuccess()) {
-                System.out.println("\n✅ " + result.getMessage());
+                System.out.println("\n[OK] " + result.getMessage());
                 afficherMetadonneesCle(result.getMetadata());
                 System.out.printf("\n  Temps de génération: %d ms%n", result.getGenerationTimeMs());
             } else {
@@ -497,7 +497,7 @@ public class SecureKeyManagerCLI {
                 request, currentUser, keyPassword);
             
             if (result.isSuccess()) {
-                System.out.println("\n✅ " + result.getMessage());
+                System.out.println("\n[OK] " + result.getMessage());
                 afficherMetadonneesCle(result.getMetadata());
                 System.out.printf("\n Temps de génération: %d ms%n", result.getGenerationTimeMs());
             } else {
@@ -951,8 +951,8 @@ public class SecureKeyManagerCLI {
         OperationResult r = operationService.verify(session, keyId, donnees.octets(), signature.octets());
         afficherResultat(r);
         System.out.println(r.isSignatureValid()
-            ? "\n ✅ SIGNATURE VALIDE : les données sont intactes et viennent du détenteur de la clé."
-            : "\n ❌ SIGNATURE INVALIDE : données modifiées, mauvaise clé ou signature falsifiée.");
+            ? "\n [OK] SIGNATURE VALIDE : les données sont intactes et viennent du détenteur de la clé."
+            : "\n [ECHEC] SIGNATURE INVALIDE : données modifiées, mauvaise clé ou signature falsifiée.");
     }
     
     private static void operationEchangeCles() throws Exception {

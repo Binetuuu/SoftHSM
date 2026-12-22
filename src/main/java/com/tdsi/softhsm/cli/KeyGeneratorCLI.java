@@ -227,7 +227,7 @@ public class KeyGeneratorCLI {
         
         System.out.println("\n  Usages autorisés :");
         for (KeyUsage usage : key.getAllowedUsages()) {
-            System.out.printf("    ✓ %s - %s%n", 
+            System.out.printf("    - %s - %s%n", 
                 usage.getDisplayName(), usage.getDescription());
         }
         
