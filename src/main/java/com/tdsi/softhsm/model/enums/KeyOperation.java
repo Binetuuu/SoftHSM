@@ -83,7 +83,14 @@ public enum KeyOperation {
     /**
      * Créer, bloquer, débloquer ou désactiver des comptes utilisateurs
      */
-    MANAGE_USERS(UserRole.ADMIN, "Gérer les comptes utilisateurs");
+    MANAGE_USERS(UserRole.ADMIN, "Gérer les comptes utilisateurs"),
+    
+    /**
+     * Changer le statut d'une clé : révoquer, déclarer compromise ou perdue,
+     * désactiver, réactiver (Module 8). Le propriétaire d'une clé peut aussi
+     * signaler lui-même sa compromission ou sa perte.
+     */
+    CHANGE_STATUS(UserRole.OPERATOR, "Changer le statut d'une clé");
     
     private final UserRole requiredRole;
     private final String description;

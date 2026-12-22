@@ -511,6 +511,19 @@ public class SecureKeyStorage {
         logger.info("{} fiche(s) de métadonnées rechargée(s)", metadataCache.size());
     }
     
+    /**
+     * Remplace les métadonnées d'une clé existante (ex. changement de statut).
+     * La clé elle-même n'est pas modifiée.
+     */
+    public void updateMetadata(KeyMetadata metadata) throws KeyStorageException {
+        if (metadata == null || !keyExists(metadata.getKeyId())) {
+            throw new KeyStorageException("Clé introuvable : "
+                + (metadata != null ? metadata.getKeyId() : null));
+        }
+        persistMetadata(metadata);
+        metadataCache.put(metadata.getKeyId(), metadata);
+    }
+    
     // ------------------------------------------------------------------
     // Enregistrements chiffrés génériques (ex. comptes utilisateurs)
     // ------------------------------------------------------------------
@@ -652,6 +665,12 @@ public class SecureKeyStorage {
         private final LocalDateTime expiresAt;
         private final Set<KeyUsage> allowedUsages;
         private final byte[] publicKey;
+        // Module 8 : dernier changement de statut et lien de remplacement
+        private LocalDateTime statusChangedAt;
+        private String statusChangedBy;
+        private String statusReason;
+        private String replacedBy;
+        private String replaces;
         
         public KeyMetadata(String keyId, String algorithm, KeyType keyType,
                            LocalDateTime createdAt, String description) {
@@ -714,6 +733,11 @@ public class SecureKeyStorage {
             allowedUsages.forEach(u -> usages.add(u.name()));
             put(p, "allowedUsages", usages.toString());
             put(p, "publicKey", publicKey != null ? Base64.getEncoder().encodeToString(publicKey) : null);
+            put(p, "statusChangedAt", statusChangedAt != null ? statusChangedAt.toString() : null);
+            put(p, "statusChangedBy", statusChangedBy);
+            put(p, "statusReason", statusReason);
+            put(p, "replacedBy", replacedBy);
+            put(p, "replaces", replaces);
             try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
                 p.store(new java.io.OutputStreamWriter(out, StandardCharsets.UTF_8), null);
                 return out.toByteArray();
@@ -733,7 +757,7 @@ public class SecureKeyStorage {
                 }
             }
             String pk = p.getProperty("publicKey");
-            return new KeyMetadata(
+            KeyMetadata m = new KeyMetadata(
                 p.getProperty("keyId"),
                 p.getProperty("algorithm"),
                 p.getProperty("keyType") != null ? KeyType.valueOf(p.getProperty("keyType")) : null,
@@ -747,6 +771,13 @@ public class SecureKeyStorage {
                 usages,
                 pk != null ? Base64.getDecoder().decode(pk) : null
             );
+            String changedAt = p.getProperty("statusChangedAt");
+            m.statusChangedAt = changedAt != null ? LocalDateTime.parse(changedAt) : null;
+            m.statusChangedBy = p.getProperty("statusChangedBy");
+            m.statusReason = p.getProperty("statusReason");
+            m.replacedBy = p.getProperty("replacedBy");
+            m.replaces = p.getProperty("replaces");
+            return m;
         }
         
         private static void put(Properties p, String k, String v) {
@@ -782,6 +813,56 @@ public class SecureKeyStorage {
         /** Clé publique encodée X.509 (SubjectPublicKeyInfo), ou null. */
         public byte[] getPublicKey() { return publicKey != null ? publicKey.clone() : null; }
         public boolean hasPublicKey() { return publicKey != null; }
+        
+        /** Date du dernier changement de statut (ex. date de compromission). */
+        public LocalDateTime getStatusChangedAt() { return statusChangedAt; }
+        /** Utilisateur ayant réalisé le dernier changement de statut. */
+        public String getStatusChangedBy() { return statusChangedBy; }
+        /** Motif du dernier changement de statut. */
+        public String getStatusReason() { return statusReason; }
+        /** Identifiant de la clé qui remplace celle-ci. */
+        public String getReplacedBy() { return replacedBy; }
+        /** Identifiant de la clé que celle-ci remplace. */
+        public String getReplaces() { return replaces; }
+        
+        /** La date d'expiration est-elle dépassée ? */
+        public boolean isPastExpiry(LocalDateTime now) {
+            return expiresAt != null && now.isAfter(expiresAt);
+        }
+        
+        /** Copie avec un nouveau statut, sa date, son auteur et son motif. */
+        public KeyMetadata withStatus(KeyStatus newStatus, LocalDateTime at, String by, String reason) {
+            KeyMetadata m = copy(newStatus);
+            m.statusChangedAt = at;
+            m.statusChangedBy = by;
+            m.statusReason = reason;
+            return m;
+        }
+        
+        /** Copie avec le lien vers la clé de remplacement. */
+        public KeyMetadata withReplacedBy(String newKeyId) {
+            KeyMetadata m = copy(status);
+            m.replacedBy = newKeyId;
+            return m;
+        }
+        
+        /** Copie avec le lien vers la clé remplacée. */
+        public KeyMetadata withReplaces(String oldKeyId) {
+            KeyMetadata m = copy(status);
+            m.replaces = oldKeyId;
+            return m;
+        }
+        
+        private KeyMetadata copy(KeyStatus newStatus) {
+            KeyMetadata m = new KeyMetadata(keyId, algorithm, keyType, createdAt, description,
+                alias, keySize, owner, newStatus, expiresAt, allowedUsages, publicKey);
+            m.statusChangedAt = statusChangedAt;
+            m.statusChangedBy = statusChangedBy;
+            m.statusReason = statusReason;
+            m.replacedBy = replacedBy;
+            m.replaces = replaces;
+            return m;
+        }
         
         @Override
         public String toString() {

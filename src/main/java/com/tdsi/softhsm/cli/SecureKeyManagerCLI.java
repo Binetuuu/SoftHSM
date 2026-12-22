@@ -10,6 +10,10 @@ import com.tdsi.softhsm.model.CryptographicKey;
 import com.tdsi.softhsm.model.User;
 import com.tdsi.softhsm.model.UserAccount;
 import com.tdsi.softhsm.model.enums.*;
+import com.tdsi.softhsm.lifecycle.KeyHistory;
+import com.tdsi.softhsm.lifecycle.KeyLifecycleService;
+import com.tdsi.softhsm.lifecycle.StatusChange;
+import com.tdsi.softhsm.model.enums.KeyStatus;
 import com.tdsi.softhsm.operations.FileOperationService;
 import com.tdsi.softhsm.operations.FileRecord;
 import com.tdsi.softhsm.operations.FileRegistry;
@@ -37,8 +41,8 @@ import java.util.Scanner;
 
 /**
  * Interface en ligne de commande pour le gestionnaire de clés sécurisé.
- * Intègre les Modules 1, 2, 6 et 11 : génération de clés, stockage sécurisé,
- * utilisation des clés et authentification par mot de passe.
+ * Intègre les Modules 1, 2, 6, 8 et 11 : génération de clés, stockage sécurisé,
+ * utilisation des clés, révocation / historique et authentification par mot de passe.
  */
 public class SecureKeyManagerCLI {
     
@@ -53,6 +57,7 @@ public class SecureKeyManagerCLI {
     private static AuthenticationService authService;
     private static KeyOperationService operationService;
     private static FileOperationService fileService;
+    private static KeyLifecycleService lifecycleService;
     private static Session session;
     private static User currentUser;
     
@@ -99,6 +104,7 @@ public class SecureKeyManagerCLI {
                         case 8 -> changerMotDePasse();
                         case 9 -> gererComptes();
                         case 10 -> utiliserCle();
+                        case 11 -> gererStatutCle();
                         case 0 -> {
                             authService.logout(session);
                             System.out.println("\n Au revoir !");
@@ -135,8 +141,8 @@ public class SecureKeyManagerCLI {
             ║                                                       ║
             ║        SoftHSM - Gestionnaire de Clés                 ║
             ║                                                       ║
-            ║ Modules 1, 2, 6 & 11 : Génération, Stockage,          ║
-            ║              Utilisation, Accès                       ║
+            ║ Modules 1, 2, 6, 8 & 11 : Génération, Stockage,       ║
+            ║         Utilisation, Révocation, Accès                ║
             ║              TDSI L3 - 2026                           ║
             ║                                                       ║
             ╚═══════════════════════════════════════════════════════╝
@@ -215,6 +221,10 @@ public class SecureKeyManagerCLI {
             
             // Initialiser le générateur de clés avec le système de sécurité
             keyGenerator.initializeSecurity(secureStorage, accessControl);
+            
+            // Cycle de vie (Module 8) : statuts, compromission, historique chiffré
+            lifecycleService = new KeyLifecycleService(secureStorage, new KeyHistory(secureStorage),
+                accessControl, authService, keyGenerator);
             
             // Effacer le mot de passe de la mémoire
             Arrays.fill(masterPassword, ' ');
@@ -346,6 +356,7 @@ public class SecureKeyManagerCLI {
             System.out.println("9.  Gérer les comptes utilisateurs");
         }
         System.out.println("10. Utiliser une clé (chiffrer, signer, échanger)");
+        System.out.println("11. Statut d'une clé (révoquer, compromission, historique)");
         System.out.println("0.  Quitter");
         System.out.println("═".repeat(60));
     }
@@ -548,6 +559,10 @@ public class SecureKeyManagerCLI {
                         metadata.getAlgorithm(),
                         metadata.getKeyType().getDisplayName(),
                         metadata.getCreatedAt().format(DATE_FORMATTER));
+                    System.out.printf("   Statut: %s | Propriétaire: %s | %s%n",
+                        etatCle(metadata),
+                        metadata.getOwner() != null ? metadata.getOwner() : "-",
+                        texteExpiration(metadata));
                     if (metadata.getDescription() != null && !metadata.getDescription().isEmpty()) {
                         System.out.printf("   Description: %s%n", metadata.getDescription());
                     }
@@ -599,9 +614,19 @@ public class SecureKeyManagerCLI {
             if (metadata.getOwner() != null) {
                 System.out.printf("Propriétaire     : %s%n", metadata.getOwner());
             }
-            System.out.printf("Statut           : %s%n", metadata.getStatus().getDisplayName());
-            System.out.printf("Expiration       : %s%n", metadata.getExpiresAt() != null
-                ? metadata.getExpiresAt().format(DATE_FORMATTER) : "aucune");
+            System.out.printf("Statut           : %s%n", etatCle(metadata));
+            if (metadata.getStatusChangedAt() != null) {
+                System.out.printf("   depuis le      : %s, par %s%n",
+                    metadata.getStatusChangedAt().format(DATE_FORMATTER), metadata.getStatusChangedBy());
+                System.out.printf("   motif          : %s%n", metadata.getStatusReason());
+            }
+            System.out.printf("Expiration       : %s%n", texteExpiration(metadata));
+            if (metadata.getReplaces() != null) {
+                System.out.printf("Remplace la clé  : %s%n", metadata.getReplaces());
+            }
+            if (metadata.getReplacedBy() != null) {
+                System.out.printf("Remplacée par    : %s%n", metadata.getReplacedBy());
+            }
             if (!metadata.getAllowedUsages().isEmpty()) {
                 System.out.printf("Usages autorisés : %s%n", metadata.getAllowedUsages());
             }
@@ -612,6 +637,8 @@ public class SecureKeyManagerCLI {
                 String pub = java.util.Base64.getEncoder().encodeToString(metadata.getPublicKey());
                 System.out.printf("Clé publique     : %s...%n", pub.substring(0, Math.min(48, pub.length())));
             }
+            
+            afficherHistorique(keyId);
             
             System.out.println("\n La clé elle-même est chiffrée et stockée en toute sécurité.");
             System.out.println("   Elle ne peut être déchiffrée qu'avec le mot de passe correct.");
@@ -1016,6 +1043,208 @@ public class SecureKeyManagerCLI {
         System.out.println(" " + Base64.getEncoder().encodeToString(pub));
     }
     
+    // ==================================================================
+    // Module 8 : statut, révocation, compromission, historique
+    // ==================================================================
+    
+    private static void gererStatutCle() throws Exception {
+        System.out.println("\n STATUT D'UNE CLÉ (révocation, compromission)");
+        System.out.println("═".repeat(60));
+        System.out.println("1. Déclarer la clé COMPROMISE   (volée, divulguée)  - définitif");
+        System.out.println("2. Déclarer la clé PERDUE                           - définitif");
+        System.out.println("3. Déclarer la clé INUTILISABLE (défaut, trop faible) - définitif");
+        System.out.println("4. Désactiver la clé            (temporaire)");
+        System.out.println("5. Réactiver une clé désactivée");
+        System.out.println("6. Déclarer la clé EXPIRÉE      (déchiffrer/vérifier seulement)");
+        System.out.println("7. Générer une clé de remplacement");
+        System.out.println("8. Historique d'une clé");
+        System.out.println("0. Retour");
+        int choix = lireEntier("Votre choix: ");
+        
+        switch (choix) {
+            case 1 -> changerStatut(KeyStatus.COMPROMISED);
+            case 2 -> changerStatut(KeyStatus.LOST);
+            case 3 -> changerStatut(KeyStatus.UNUSABLE);
+            case 4 -> changerStatut(KeyStatus.DISABLED);
+            case 5 -> changerStatut(KeyStatus.ACTIVE);
+            case 6 -> changerStatut(KeyStatus.EXPIRED);
+            case 7 -> {
+                String keyId = lireChaine("ID de la clé à remplacer: ");
+                if (afficherResume(keyId) != null) {
+                    genererRemplacement(keyId);
+                }
+            }
+            case 8 -> afficherHistorique(lireChaine("ID de la clé: "));
+            case 0 -> { }
+            default -> System.out.println(" Choix invalide");
+        }
+    }
+    
+    private static void changerStatut(KeyStatus cible) throws Exception {
+        String keyId = lireChaine("ID de la clé: ");
+        SecureKeyStorage.KeyMetadata meta = afficherResume(keyId);
+        if (meta == null) {
+            return;
+        }
+        if (!meta.getStatus().canTransitionTo(cible)) {
+            System.out.println("\n Impossible : la clé est « " + meta.getStatus().getLabel() + " »"
+                + (meta.getStatus().isTerminal() ? " (statut définitif)." : ", elle ne peut pas devenir « "
+                + cible.getLabel() + " »."));
+            return;
+        }
+        
+        // Conséquences, avant confirmation
+        List<FileRecord> fichiers = fichiersChiffresAvec(keyId);
+        System.out.println("\n CONSÉQUENCES");
+        switch (cible) {
+            case COMPROMISED, LOST, UNUSABLE -> {
+                System.out.println(" - La clé sera bloquée IMMÉDIATEMENT pour toutes les opérations.");
+                System.out.println(" - Ce statut est DÉFINITIF : elle ne pourra jamais être réactivée.");
+                if (!fichiers.isEmpty()) {
+                    System.out.println(" - " + fichiers.size() + " fichier(s) chiffré(s) avec cette clé ne pourront"
+                        + " plus être déchiffrés :");
+                    fichiers.forEach(f -> System.out.println("     " + f.getFile().getFileName()));
+                    System.out.println("   Pour les récupérer, annulez, déchiffrez-les d'abord (menu 10 > 7),");
+                    System.out.println("   puis revenez déclarer la clé.");
+                }
+            }
+            case DISABLED -> System.out.println(" - La clé sera bloquée jusqu'à sa réactivation.");
+            case ACTIVE -> System.out.println(" - La clé pourra de nouveau être utilisée normalement.");
+            case EXPIRED -> System.out.println(" - La clé ne pourra plus chiffrer ni signer, seulement"
+                + " déchiffrer et vérifier d'anciennes données.");
+            default -> { }
+        }
+        
+        String motif = lireChaine("\nMotif (obligatoire, conservé dans l'historique): ");
+        if (motif.isBlank()) {
+            System.out.println(" Motif vide : opération annulée.");
+            return;
+        }
+        if (!lireOuiNon("Confirmer le passage à « " + cible.getLabel() + " » ? (o/n): ")) {
+            System.out.println(" Opération annulée.");
+            return;
+        }
+        
+        try {
+            SecureKeyStorage.KeyMetadata maj = lifecycleService.changeStatus(session, keyId, cible, motif);
+            System.out.println("\n[OK] Statut de la clé : " + maj.getStatus().getLabel());
+            System.out.println("     le " + maj.getStatusChangedAt().format(DATE_FORMATTER)
+                + " par " + maj.getStatusChangedBy());
+            
+            if (cible == KeyStatus.COMPROMISED || cible == KeyStatus.LOST || cible == KeyStatus.UNUSABLE) {
+                System.out.println("\n RECOMMANDATION : générez une nouvelle clé pour remplacer celle-ci.");
+                if (lireOuiNon("Générer la clé de remplacement maintenant ? (o/n): ")) {
+                    genererRemplacement(keyId);
+                }
+            }
+        } catch (KeyOperationException e) {
+            System.out.println("\n Refusé : " + e.getMessage());
+        }
+    }
+    
+    private static void genererRemplacement(String keyId) throws Exception {
+        if (!accessControl.hasPermission(currentUser, KeyOperation.GENERATE)) {
+            System.out.println(" Générer une clé demande le rôle "
+                + KeyOperation.GENERATE.getRequiredRole().getDescription()
+                + " : demandez à un opérateur de clés.");
+            return;
+        }
+        SecureKeyStorage.KeyMetadata ancienne = secureStorage.getKeyMetadata(keyId);
+        String suggestion = KeyLifecycleService.suggestAlias(ancienne);
+        System.out.println("\n CLÉ DE REMPLACEMENT");
+        System.out.println(" Même algorithme (" + ancienne.getAlgorithm() + "), mêmes usages, même propriétaire.");
+        String alias = lireChaine("Alias de la nouvelle clé [" + suggestion + "]: ");
+        char[] pwd = lireMotDePasseAvecConfirmation();
+        try {
+            SecureKeyStorage.KeyMetadata nouvelle = lifecycleService.generateReplacement(
+                session, keyId, alias.isBlank() ? suggestion : alias, pwd);
+            SecureKeyStorage.KeyMetadata apres = secureStorage.getKeyMetadata(keyId);
+            System.out.println("\n[OK] Nouvelle clé : " + nouvelle.getAlias());
+            System.out.println("     ID : " + nouvelle.getKeyId());
+            System.out.println("     Expiration : " + texteExpiration(nouvelle));
+            System.out.println(" Ancienne clé : statut « " + apres.getStatus().getLabel() + " », liée à la nouvelle.");
+        } catch (KeyOperationException e) {
+            System.out.println("\n Refusé : " + e.getMessage());
+        } finally {
+            effacer(pwd);
+        }
+    }
+    
+    /** Affiche l'essentiel d'une clé ; null si elle n'existe pas. */
+    private static SecureKeyStorage.KeyMetadata afficherResume(String keyId) throws KeyStorageException {
+        if (keyId == null || keyId.isBlank() || !secureStorage.keyExists(keyId)) {
+            System.out.println(" Aucune clé trouvée avec cet ID.");
+            return null;
+        }
+        SecureKeyStorage.KeyMetadata m = secureStorage.getKeyMetadata(keyId);
+        System.out.println("\n Clé    : " + (m.getAlias() != null ? m.getAlias() : keyId)
+            + " (" + m.getAlgorithm() + ")");
+        System.out.println(" Statut : " + etatCle(m) + " | " + texteExpiration(m));
+        return m;
+    }
+    
+    private static void afficherHistorique(String keyId) {
+        try {
+            List<StatusChange> evenements = lifecycleService.history(session, keyId);
+            System.out.println("\n HISTORIQUE DU STATUT");
+            System.out.println("─".repeat(60));
+            SecureKeyStorage.KeyMetadata m = secureStorage.keyExists(keyId) ? secureStorage.getKeyMetadata(keyId) : null;
+            if (m != null && m.getCreatedAt() != null) {
+                System.out.printf(" %s  Création (%s)%n", m.getCreatedAt().format(DATE_FORMATTER),
+                    m.getOwner() != null ? "propriétaire " + m.getOwner() : "-");
+            }
+            if (evenements.isEmpty()) {
+                System.out.println(" Aucun changement de statut.");
+            }
+            for (StatusChange e : evenements) {
+                String quoi = switch (e.getType()) {
+                    case STATUS_CHANGE -> e.getFrom().getLabel() + " -> " + e.getTo().getLabel();
+                    case CREATED_AS_REPLACEMENT -> "Créée en remplacement de " + e.getRelatedKeyId();
+                    case REPLACEMENT_LINKED -> "Clé de remplacement : " + e.getRelatedKeyId();
+                };
+                System.out.printf(" %s  %s  (par %s)%n", e.getAt().format(DATE_FORMATTER), quoi, e.getUser());
+                if (e.getReason() != null && e.getType() == StatusChange.Type.STATUS_CHANGE) {
+                    System.out.println("                      motif : " + e.getReason());
+                }
+            }
+        } catch (KeyOperationException | KeyStorageException e) {
+            System.out.println(" Historique indisponible : " + e.getMessage());
+        }
+    }
+    
+    /** Fichiers de « Mes fichiers » chiffrés avec cette clé (visibles par l'utilisateur). */
+    private static List<FileRecord> fichiersChiffresAvec(String keyId) {
+        try {
+            return fileService.listFiles(session).stream()
+                .filter(f -> f.getKind() == FileRecord.Kind.ENCRYPTED && keyId.equals(f.getKeyId()) && f.exists())
+                .toList();
+        } catch (KeyOperationException e) {
+            return List.of();
+        }
+    }
+    
+    /** Statut lisible, avec l'expiration si la date est dépassée. */
+    private static String etatCle(SecureKeyStorage.KeyMetadata m) {
+        String s = m.getStatus().getLabel().toUpperCase();
+        if (m.getStatus() == KeyStatus.ACTIVE && m.isPastExpiry(LocalDateTime.now())) {
+            s += " (date d'expiration dépassée)";
+        }
+        return s;
+    }
+    
+    private static String texteExpiration(SecureKeyStorage.KeyMetadata m) {
+        if (m.getExpiresAt() == null) {
+            return "sans expiration";
+        }
+        LocalDateTime now = LocalDateTime.now();
+        String date = m.getExpiresAt().format(DateTimeFormatter.ofPattern("dd/MM/yyyy"));
+        if (now.isAfter(m.getExpiresAt())) {
+            return "EXPIRÉE le " + date;
+        }
+        long jours = java.time.Duration.between(now, m.getExpiresAt()).toDays();
+        return "expire le " + date + " (dans " + jours + " jour" + (jours > 1 ? "s" : "") + ")";
+    }
+    
     /** Affiche le fichier produit et rappelle la liste « Mes fichiers ». */
     private static void afficherFichierCree(FileRecord record) {
         System.out.println("\n Fichier créé : " + record.getFile());
@@ -1167,6 +1396,9 @@ public class SecureKeyManagerCLI {
         System.out.printf("  Durée     : %.2f ms%n", r.getDurationMillis());
         if (r.getOutput() != null) {
             System.out.printf("  Taille    : %d octets%n", r.getOutput().length);
+        }
+        if (r.getWarning() != null) {
+            System.out.println("  [ATTENTION] " + r.getWarning());
         }
     }
     
