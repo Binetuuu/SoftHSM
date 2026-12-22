@@ -117,6 +117,16 @@ class KeyAccessControlTest {
     }
     
     @Test
+    @DisplayName("Séparation des tâches : seuls l'auditeur et l'admin lisent le journal")
+    void onlyAuditorAndAdminCanAudit() {
+        assertTrue(accessControl.hasPermission(new User("a", UserRole.AUDITOR), KeyOperation.AUDIT));
+        assertTrue(accessControl.hasPermission(new User("b", UserRole.ADMIN), KeyOperation.AUDIT));
+        assertFalse(accessControl.hasPermission(new User("c", UserRole.OPERATOR), KeyOperation.AUDIT));
+        assertFalse(accessControl.hasPermission(new User("d", UserRole.USER), KeyOperation.AUDIT));
+        assertFalse(accessControl.hasPermission(new User("e", UserRole.GUEST), KeyOperation.AUDIT));
+    }
+    
+    @Test
     @DisplayName("Un invité devrait seulement pouvoir voir les métadonnées")
     void guestShouldOnlyViewMetadata() throws AccessDeniedException {
         User guest = new User("guest", UserRole.GUEST);
